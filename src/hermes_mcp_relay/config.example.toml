@@ -1,0 +1,29 @@
+[server]
+host = "127.0.0.1"
+port = 8765
+public_url = ""  # Optional external origin, without /mcp
+language = "en"
+
+[hermes]
+command = "hermes"
+home = "~/.hermes"
+
+[agents]
+allow = []  # Explicitly add existing profile IDs before serving
+default = "default"
+wait_for_own_cron = []
+max_pending = 5
+turn_timeout_minutes = 60
+
+[cron]
+agents = []
+
+[checks]
+secrets = true
+plugins = []
+
+[inbox]
+plugins = []
+
+[notify]
+method = "none"
