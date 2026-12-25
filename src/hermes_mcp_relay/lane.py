@@ -152,11 +152,11 @@ class Lane:
         key = row["id"]
         plan = plan or Launch()
         argv = [self.command, "-p", row["agent"], "chat", "-Q", "--query-file", "-"]
+        argv += plan.args
         if row["turn"]:
             argv += ["--resume", row["session"]]
         elif plan.source_tool:
             argv += ["--source", "tool"]
-        argv += plan.args
         guard = plan.guard and {
             "script": str(plan.guard.script),
             "data": dict(plan.guard.data),
@@ -249,6 +249,8 @@ class Lane:
                 return
             try:
                 prompt = self.turns.prompt(turn, self.prompt(row))
+                if not isinstance(prompt, str):
+                    raise TypeError()
                 prompt.encode()
             except BaseException as error:  # noqa: BLE001
                 self.report(row, "prompt", error)

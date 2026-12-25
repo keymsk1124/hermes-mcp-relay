@@ -26,14 +26,11 @@ def stop(process):
     for sig in (signal.SIGTERM, signal.SIGKILL):
         if process.poll() is not None:
             return
-        try:
+        # macOS refuses with EPERM once the leader has exited but is not reaped.
+        with suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            pass
-        try:
+        with suppress(subprocess.TimeoutExpired):
             process.wait(GRACE)
-        except subprocess.TimeoutExpired:
-            pass
 
 
 def record(path, value):

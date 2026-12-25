@@ -116,7 +116,7 @@ class Guard:
 
 @dataclass(frozen=True)
 class Launch:
-    args: tuple[str, ...] = ()  # added at the end of the command line
+    args: tuple[str, ...] = ()  # go before --resume or --source tool
     source_tool: bool = True  # False omits --source tool from a new conversation
     cwd: Path | None = None  # None keeps the relay's own choice
     guard: Guard | None = None

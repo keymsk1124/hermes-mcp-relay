@@ -22,8 +22,8 @@ prompt = sys.stdin.read()
 assert "[[NEEDS_REPLY]]" in prompt
 extra = [arg for arg in args[6:] if arg == "--accept-hooks"]
 assert args[6:] in (
-    ["--source", "tool", *extra],
-    ["--resume", "test-session", *extra],
+    [*extra, "--source", "tool"],
+    [*extra, "--resume", "test-session"],
     extra,
 )
 with (home / "calls").open("a") as out:

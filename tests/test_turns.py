@@ -254,7 +254,7 @@ def test_launch_options(service, lanes, isolated):
     assert finish(worker, service, key)["status"] == "done"
     first, second = lines(isolated / "launches")
     assert first["argv"][7:] == ["--accept-hooks"]
-    assert second["argv"][7:] == ["--resume", "test-session", "--accept-hooks"]
+    assert second["argv"][7:] == ["--accept-hooks", "--resume", "test-session"]
     assert first["cwd"] == second["cwd"] == str(folder.resolve())
     turns = [turn for step, turn in policy.seen if step == "enter"]
     assert [(t.id, t.agent, t.title, t.body) for t in turns] == [
@@ -263,6 +263,21 @@ def test_launch_options(service, lanes, isolated):
     assert [(t.turn, t.answer, t.session) for t in turns] == [
         (0, None, None),
         (1, "blue", "test-session"),
+    ]
+
+
+def test_args_come_before_the_conversation(service, lanes, isolated):
+    """hermes-relay's order, which its contract tests compare literally."""
+    worker = lanes(Policy(Launch(args=("--accept-hooks",))))
+    key = service.submit("Color", "choose", "args-order")["id"]
+    finish(worker, service, key)
+    service.reply(key, "blue", 0)
+    finish(worker, service, key)
+    command = [str(isolated / "hermes"), "-p", "default", "chat", "-Q"]
+    command += ["--query-file", "-", "--accept-hooks"]
+    assert [launch["argv"] for launch in lines(isolated / "launches")] == [
+        [*command, "--source", "tool"],
+        [*command, "--resume", "test-session"],
     ]
 
 
@@ -423,7 +438,16 @@ def test_prompt_gets_and_replaces_the_whole_text(service, lanes, isolated):
     assert launch["prompt"] == original.replace("@", "(at)") + "\n\nend"
 
 
-@pytest.mark.parametrize("result", ["raise", "exit", None, "\ud800"])
+class Encodable:
+    """Not a string, although it can be encoded like one."""
+
+    def encode(self):
+        return b""
+
+
+@pytest.mark.parametrize(
+    "result", ["raise", "exit", None, "\ud800", Path("x"), Encodable()]
+)
 def test_prompt_failure_does_not_launch(service, lanes, isolated, caplog, result):
     class Faulty(Policy):
         def prompt(self, turn, text):
@@ -441,7 +465,8 @@ def test_prompt_failure_does_not_launch(service, lanes, isolated, caplog, result
     assert (row["status"], row["result"]) == ("failed", EN["startup"])
     assert policy.steps() == ["enter", "exit"]
     assert not (isolated / "launches").exists() and not runs(service)
-    assert "turn policy failed" in caplog.text and "confidential" not in caplog.text
+    assert f"turn policy failed {key} prompt" in caplog.text
+    assert "confidential" not in caplog.text
 
 
 # --- Guard -------------------------------------------------------------------
@@ -502,6 +527,39 @@ def test_guard_ends_the_turn(
     if fault == "hang":
         until(lambda: gone(int((isolated / "guard.child").read_text())))
         assert all(gone(q["pid"]) for q in lines(isolated / "guard.log"))
+
+
+@pytest.mark.parametrize(
+    ("reply", "answer"),
+    [
+        (b"", None),
+        (b" \n", None),
+        (b"null", None),
+        (b"{}", None),
+        (b'{"ended": null}', None),
+        (b'{"ended": "x"}', ("x", {})),
+        (b'{"ended": "x", "detail": []}', ("x", {})),
+        (b'{"ended": "x", "detail": false}', ("x", {})),
+        (b'{"ended": "x", "detail": {"y": 1}}', ("x", {"y": 1})),
+    ],
+)
+def test_guard_replies(reply, answer):
+    assert runner.verdict(reply) == answer
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        b"[]",
+        b'{"ended": ""}',
+        b'{"ended": 1}',
+        b'{"ended": "x", "detail": [1]}',
+        b'{"ended": null}'.ljust(65537),
+    ],
+)
+def test_invalid_guard_replies(reply):
+    with pytest.raises((TypeError, ValueError)):
+        runner.verdict(reply)
 
 
 def test_guard_leaves_no_children(service, lanes, isolated):
@@ -568,6 +626,23 @@ def test_guard_dies_with_its_runner(service, lanes, isolated, stage):
     until(lambda: gone(int((isolated / "guard.child").read_text())))
     assert finish(worker, service, key)["result"] == EN["interrupted"]
     assert not copies(isolated) and not runs(service)
+
+
+def test_stop_survives_an_exit_in_between(monkeypatch):
+    """The command exits after stop() has looked and before it sends the signal."""
+    process = subprocess.Popen(["/usr/bin/true"], start_new_session=True)
+    status = ["/bin/ps", "-o", "stat=", "-p", str(process.pid)]
+    until(lambda: subprocess.check_output(status).startswith(b"Z"))
+    polls = []
+    original = process.poll
+
+    def poll():
+        polls.append(True)
+        return None if len(polls) == 1 else original()
+
+    monkeypatch.setattr(process, "poll", poll)
+    runner.stop(process)
+    assert process.returncode == 0
 
 
 def test_runner_starts_nothing_for_a_stopped_relay(isolated):
