@@ -1,10 +1,9 @@
 import hashlib
 import json
-import secrets
-import time
 from threading import Lock
 
 from . import profiles
+from .ledger import FINISHED
 from .messages import Refuse
 
 
@@ -26,11 +25,12 @@ class Service:
         with self.ledger.connect() as db:
             for agent in names:
                 last = db.execute(
-                    "select id,title,status,queued from tasks where agent=? order by queued desc,rowid desc limit 1",
+                    "select id,title,status,queued from tasks where agent=? and hidden=0 order by queued desc,rowid desc limit 1",
                     (agent,),
                 ).fetchone()
                 busy = db.execute(
-                    "select 1 from tasks where agent=? and status='running'", (agent,)
+                    "select 1 from tasks where agent=? and hidden=0 and status='running'",
+                    (agent,),
                 ).fetchone()
                 info = {
                     "id": agent,
@@ -76,10 +76,8 @@ class Service:
         if title.splitlines() != [title] or not title.strip() or not body.strip():
             raise Refuse(self.msg["invalid"])
         signature = digest([agent, title, body])
-        with self.ledger.connect(True) as db:
-            prior = db.execute(
-                "select * from tasks where request_id=?", (request_id,)
-            ).fetchone()
+        with self.ledger.transaction() as db:
+            prior = self.ledger.find(db, request_id)
             if prior and prior["signature"] == signature:
                 return {"id": prior["id"]}
             if not profiles.available(self.cfg, agent):
@@ -95,38 +93,50 @@ class Service:
                 >= self.cfg.agents.max_pending
             ):
                 raise Refuse(self.msg["capacity"])
-            key = "t_" + secrets.token_hex(8)
-            db.execute(
-                "insert into tasks(id,request_id,signature,agent,title,body,queued) values(?,?,?,?,?,?,?)",
-                (key, request_id, signature, agent, title, body, time.time()),
+            key = self.ledger.accept(
+                db,
+                request_id=request_id,
+                signature=signature,
+                agent=agent,
+                title=title,
+                body=body,
             )
         return {"id": key}
 
     def items(self, kind, issues, only=None):
         if kind in ("all", "task"):
-            with self.ledger.connect() as db:
-                db.create_function("allowed", 1, self.cfg.agents.allows)
-                query = """select id,'task' as kind,agent as agent_id,title,status,result as body,turn,queued
-                    from tasks """
-                if only is not None:
-                    rows = db.execute(query + "where id=? and allowed(agent)", (only,))
-                else:
-                    # A long-running task enters the latest 200 when it finishes.
-                    rows = db.execute(
-                        """with recent as (
-                            select t.id as task,coalesce(e.occurred,t.queued) as finished
-                            from tasks t left join events e on e.task=t.id and e.turn=t.turn
-                            where allowed(t.agent) and t.status in ('done','failed')
-                            order by finished desc,t.rowid desc limit 200
-                        ) """
-                        + query
-                        + """left join recent on recent.task=id
-                        where recent.task is not null or
-                            (allowed(agent) and status not in ('done','failed'))
-                        order by coalesce(finished,queued) desc,tasks.rowid desc"""
-                    )
-                for row in rows:
-                    yield dict(row)
+            if only is not None:
+                with self.ledger.connect() as db:
+                    row = db.execute(
+                        "select * from tasks where id=? and hidden=0", (only,)
+                    ).fetchone()
+                rows = [dict(row)] if row else []
+            else:
+                with self.ledger.connect() as db:
+                    rows = self.ledger.rows(db)
+            allowed = [row for row in rows if self.cfg.agents.allows(row["agent"])]
+            if only is None:
+                # A long-running task enters the latest 200 when it finishes.
+                kept = []
+                finished = 0
+                for row in allowed:
+                    if row["status"] in FINISHED:
+                        if finished >= 200:
+                            continue
+                        finished += 1
+                    kept.append(row)
+                allowed = kept
+            for row in allowed:
+                yield {
+                    "id": row["id"],
+                    "kind": "task",
+                    "agent_id": row["agent"],
+                    "title": row["title"],
+                    "status": row["status"],
+                    "body": row["result"],
+                    "turn": row["turn"],
+                    "queued": row["queued"],
+                }
         if kind in ("all", "cron"):
             for agent in self.cfg.scheduled:
                 try:
@@ -139,33 +149,23 @@ class Service:
                 yield from self.extensions.questions(issues, only)
 
     def listing(self, kind="all", since=None):
-        prev = {}
-        if since:
-            with self.ledger.connect() as db:
-                prior = db.execute(
-                    "select hashes from cursors where id=? and kind=?", (since, kind)
-                ).fetchone()
-                if not prior:
-                    raise Refuse(self.msg["cursor"])
-                prev = json.loads(prior[0])
         issues = {}
         items = []
         hashes = {}
         for item in self.items(kind, issues):
             key = item["id"]
             hashes[key] = digest(item)
-            if prev.get(key) != hashes[key]:
+            items.append(item)
+        try:
+            changed, cursor = self.ledger.changes(kind, hashes, since)
+        except ValueError:
+            raise Refuse(self.msg["cursor"]) from None
+        selected = []
+        for item in items:
+            if item["id"] in changed:
                 item.pop("body")
-                items.append(item)
-        cursor = secrets.token_hex(16)
-        with self.ledger.connect(True) as db:
-            db.execute(
-                "insert into cursors values(?,?,?)", (cursor, kind, json.dumps(hashes))
-            )
-            db.execute(
-                "delete from cursors where rowid <= (select max(rowid)-1000 from cursors)"
-            )
-        return {"items": items, "cursor": cursor, "attention": issues}
+                selected.append(item)
+        return {"items": selected, "cursor": cursor, "attention": issues}
 
     def result(self, key, offset=0):
         kind = (
@@ -205,18 +205,21 @@ class Service:
                     except Exception:  # noqa: BLE001
                         raise Refuse(self.msg["source"]) from None
                 return {"id": key, "status": "done"}
-        with self.ledger.connect(True) as db:
+        with self.ledger.transaction() as db:
             row = db.execute(
-                "select * from tasks where id=? and status='needs_reply'", (key,)
+                "select * from tasks where id=? and hidden=0", (key,)
             ).fetchone()
-            if not row or not profiles.available(self.cfg, row["agent"]):
+            if (
+                not row
+                or row["status"] != "needs_reply"
+                or not profiles.available(self.cfg, row["agent"])
+            ):
                 raise Refuse(self.msg["reply"])
             if turn is not None and turn != row["turn"]:
                 raise Refuse(self.msg["stale"])
             self.extensions.check(row["agent"], answer)
-            db.execute(
-                """update tasks set turn=turn+1,answer=?,queued=?,status='queued',result=''
-                where id=?""",
-                (answer, time.time(), key),
-            )
+            try:
+                self.ledger.reply(db, key, answer, turn=turn)
+            except ValueError:
+                raise Refuse(self.msg["reply"]) from None
         return {"id": key, "status": "queued"}

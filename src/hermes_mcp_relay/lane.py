@@ -132,7 +132,7 @@ class Lane:
                 start_new_session=True,
                 pass_fds=(handle,),
             )
-            self.jobs[key] = process
+            self.jobs[key] = (process, row["agent"])
             try:
                 process.stdin.write(json.dumps(job).encode() + b"\n")
                 process.stdin.flush()
@@ -167,7 +167,14 @@ class Lane:
                 if row["id"] in self.jobs:
                     return
                 reason = "startup"
-        self.ledger.finish(row, "failed", self.cfg.msg[reason])
+        with self.ledger.transaction() as db:
+            self.ledger.finish(
+                db,
+                row["id"],
+                "failed",
+                self.cfg.msg[reason],
+                turn=row["turn"],
+            )
 
     def recover(self, row):
         key = row["id"]
@@ -197,17 +204,26 @@ class Lane:
             session = result["session"]
         except (FileNotFoundError, ValueError, KeyError, TypeError):
             status, text, session = "failed", self.cfg.msg["interrupted"], None
-        self.ledger.finish(row, status, text, session)
+        with self.ledger.transaction() as db:
+            self.ledger.finish(
+                db,
+                row["id"],
+                status,
+                text,
+                session=session,
+                turn=row["turn"],
+            )
         lock.unlink(missing_ok=True)
         path.unlink(missing_ok=True)
 
     def cycle(self):
-        for key, process in list(self.jobs.items()):
+        for key, (process, _) in list(self.jobs.items()):
             if process.poll() is not None:
                 process.stdin.close()
                 del self.jobs[key]
         rows = self.ledger.active()
-        busy = {r["agent"] for r in rows if r["status"] == "running"}
+        busy = {agent for _, agent in self.jobs.values()}
+        busy |= {r["agent"] for r in rows if r["status"] == "running"}
         for row in rows:
             try:
                 if row["status"] == "running":

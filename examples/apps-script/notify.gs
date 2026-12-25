@@ -12,7 +12,7 @@ function doPost(e) {
   try { q = JSON.parse(e.postData.contents); } catch (_) { return reply({ ok: false, reason: 'format' }); }
   if (!q || !same(String(q.key || ''), KEY)) return reply({ ok: false, reason: 'key' });
   const id = String(q.id || ''), state = String(q.event || ''), once = String(q.once || '');
-  if (!/^(t_[a-f0-9]{16}|job-[a-f0-9]{12})$/.test(id) || !Object.keys(STATES).includes(state) || !/^[a-f0-9]{32}$/.test(once)) {
+  if (!/^(t_[a-f0-9]{6,32}|job-[a-f0-9]{12})$/.test(id) || !Object.keys(STATES).includes(state) || !/^[a-f0-9]{32}$/.test(once)) {
     return reply({ ok: false, reason: 'format' });
   }
   const lock = LockService.getScriptLock();

@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 SCRIPT = "script.google.com"
 CONTENT = "script.googleusercontent.com"
 URL = re.compile(r"https://script\.google\.com/macros/s/[a-zA-Z0-9_-]+/exec")
-IDENTIFIER = re.compile(r"t_[a-f0-9]{16}|job-[a-f0-9]{12}")
+IDENTIFIER = re.compile(r"t_[a-f0-9]{6,32}|job-[a-f0-9]{12}")
 
 
 def request(host, method, target, body=None):

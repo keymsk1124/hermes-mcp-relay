@@ -115,7 +115,9 @@ class Notifier:
             for task, turn, event, when, agent in db.execute(
                 """
                 select task,e.turn,event,occurred,agent from events e join tasks t on t.id=e.task
-                where occurred>=? order by occurred""",
+                where occurred>=? and t.hidden=0
+                  and e.event in ('done','failed','question','silent')
+                order by occurred""",
                 (cutoff,),
             ):
                 if self.cfg.agents.allows(agent):
@@ -125,9 +127,14 @@ class Notifier:
         if item.startswith("t_"):
             with self.ledger.connect() as db:
                 row = db.execute(
-                    "select agent from tasks where id=?", (item,)
+                    "select agent,hidden,status from tasks where id=?", (item,)
                 ).fetchone()
-                return row and self.cfg.agents.allows(row[0])
+            return bool(
+                row
+                and not row["hidden"]
+                and row["status"] != "cancelled"
+                and self.cfg.agents.allows(row["agent"])
+            )
         failure = None
         for agent in self.cfg.scheduled:
             try:
