@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
@@ -18,29 +19,35 @@ BUILTIN_TOOL_NAMES = frozenset(
     {"list_agents", "submit_task", "list_items", "get_result", "reply"}
 )
 
-_AUDIT = ContextVar("tool_audit", default=None)
 _NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
 _KIND = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
 _STATUS = re.compile(r"^[a-z_]{1,32}$")
+TASK_ID = re.compile(r"^t_[a-f0-9]{6,32}$")
+JOB_ID = re.compile(r"^job-[a-f0-9]{12}$")
 
 
-def _identifier(value):
+@dataclass
+class AuditState:
+    exception_kind: str | None = None
+    result: Any = field(default=None)
+
+
+_AUDIT = ContextVar("tool_audit", default=None)
+
+
+def fixed_id(value):
+    return isinstance(value, str) and bool(
+        TASK_ID.fullmatch(value) or JOB_ID.fullmatch(value)
+    )
+
+
+def safe_identifier(value):
     return value if isinstance(value, str) and _IDENTIFIER.fullmatch(value) else None
 
 
-def argument_id(arguments):
-    if isinstance(arguments, dict):
-        return _identifier(arguments.get("id"))
-    return None
-
-
-def result_id(result, arguments=None):
-    if isinstance(result, dict):
-        found = _identifier(result.get("id"))
-        if found:
-            return found
-    return argument_id(arguments)
+def exception_kind(error):
+    return getattr(error, "audit_kind", type(error).__name__)
 
 
 def result_kind(result):
@@ -54,29 +61,41 @@ def result_kind(result):
 
 
 def begin_audit():
-    return _AUDIT.set([])
+    return _AUDIT.set(AuditState())
 
 
 def end_audit(token):
     _AUDIT.reset(token)
 
 
-def audit(label, kind, item_id=None):
-    """Record only the tool name, result kind and item ID.
+def audit_state():
+    return _AUDIT.get()
 
-    One MCP call records at most once, even when a plugin tool finishes
-    through Context.run.
-    """
-    current = _AUDIT.get()
-    if current is not None:
-        if current:
-            return False
-        current.append(True)
+
+def record_exception(error):
+    state = _AUDIT.get()
+    if state is not None and not isinstance(error, Refuse):
+        state.exception_kind = exception_kind(error)
+
+
+def record_refusal():
+    state = _AUDIT.get()
+    if state is not None:
+        state.exception_kind = None
+
+
+def record_result(result):
+    state = _AUDIT.get()
+    if state is not None:
+        state.result = result
+
+
+def audit(label, kind, item_id=None):
+    """Record only the tool name, result kind and safe item ID."""
     name = label if isinstance(label, str) and _NAME.fullmatch(label) else "?"
     outcome = kind if isinstance(kind, str) and _KIND.fullmatch(kind) else "error"
-    item = _identifier(item_id) or "-"
+    item = safe_identifier(item_id) or "-"
     LOG.info("tool %s %s %s", name, outcome, item)
-    return True
 
 
 def builtin_tools(service):
@@ -86,8 +105,10 @@ def builtin_tools(service):
         try:
             return await asyncio.to_thread(fn, *args)
         except Refuse as exc:
+            record_refusal()
             return {"error": str(exc)}
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            record_exception(exc)
             return {"error": msg["unavailable"]}
 
     async def list_agents() -> Result:

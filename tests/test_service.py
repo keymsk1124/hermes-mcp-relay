@@ -46,6 +46,8 @@ def test_messages():
         ("[log]\nfile=1", "log.file"),
         ("[agents]\nturn_timeout_minutes=0", "agents.turn_timeout_minutes"),
         ('[cron]\nsilent_texts="no"', "cron.silent_texts"),
+        ('[cron]\nsilent_texts=[""]', "cron.silent_texts"),
+        ('[cron]\nsilent_texts=["   "]', "cron.silent_texts"),
         ('[tools]\nbuiltin="false"', "tools.builtin"),
     ],
 )
@@ -328,6 +330,7 @@ def test_inbox_checked_and_answer_status(service):
     service.cfg.plugins = [
         config.PluginEntry(use=f"{__name__}:unchecked_plugin"),
         config.PluginEntry(use=f"{__name__}:source_plugin"),
+        config.PluginEntry(use=f"{__name__}:policy_plugin"),
     ]
     service.extensions = Extensions(service.cfg)
     assert service.reply("open-1", "token: abc") == {
@@ -335,6 +338,8 @@ def test_inbox_checked_and_answer_status(service):
         "status": "saved",
     }
     assert service.extensions.sources["open-"].saved == "token: abc"
+    with pytest.raises(Refuse, match="refused"):
+        service.reply("open-1", "deny")
     with pytest.raises(Refuse, match=EN["secret"]):
         service.reply("ask-1", "token: abc")
     UncheckedSource.status = None
@@ -342,6 +347,14 @@ def test_inbox_checked_and_answer_status(service):
         service.cfg.plugins = [config.PluginEntry(use=f"{__name__}:unchecked_plugin")]
         service.extensions = Extensions(service.cfg)
         assert service.reply("open-1", "plain") == {"id": "open-1", "status": "done"}
+    finally:
+        UncheckedSource.status = "saved"
+    UncheckedSource.status = 123
+    try:
+        service.cfg.plugins = [config.PluginEntry(use=f"{__name__}:unchecked_plugin")]
+        service.extensions = Extensions(service.cfg)
+        with pytest.raises(Refuse, match=EN["unconfirmed"]):
+            service.reply("open-1", "plain")
     finally:
         UncheckedSource.status = "saved"
 

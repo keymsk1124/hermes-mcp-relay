@@ -91,6 +91,17 @@ class Cron(Strict):
     agents: list[Profile] = []
     silent_texts: list[str] = []
 
+    @field_validator("silent_texts")
+    @classmethod
+    def trimmed_silent_texts(cls, value):
+        texts = []
+        for text in value:
+            text = text.strip()
+            if not text:
+                raise ValueError()
+            texts.append(text)
+        return texts
+
 
 class PluginEntry(Strict):
     use: str

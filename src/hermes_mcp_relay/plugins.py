@@ -13,12 +13,35 @@ from importlib import import_module
 from pathlib import Path
 from queue import SimpleQueue
 from string import Formatter
-from types import MappingProxyType
-from typing import Protocol, TypedDict
+from types import MappingProxyType, NoneType, UnionType
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    Protocol,
+    TypedDict,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+    is_typeddict,
+)
+
+from mcp.server.fastmcp.tools.base import Tool
 
 from . import config, profiles
 from .messages import CATALOG, Refuse
-from .tools import BUILTIN_TOOL_NAMES, audit, result_id, result_kind
+from .tools import (
+    BUILTIN_TOOL_NAMES,
+    audit,
+    audit_state,
+    exception_kind,
+    fixed_id,
+    record_exception,
+    record_refusal,
+    record_result,
+    result_kind,
+)
 
 LOG = logging.getLogger(__name__)
 PLUGIN_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
@@ -90,7 +113,7 @@ class Inboxes:
 
     def questions(self, issues, only=None):
         with self._lock:
-            yield from self._extensions.questions(issues, only)
+            return list(self._extensions.questions(issues, only))
 
     def answer(self, key, answer):
         ext = self._extensions
@@ -115,12 +138,12 @@ class Inboxes:
                 if not any(q["id"] == key for q in questions):
                     raise Refuse(ext.cfg.msg["reply"])
                 result = ext.answer(source, key, answer)
-                if result is not None and not isinstance(result, str):
-                    raise ValueError()
             except Refuse:
                 raise
             except Exception:  # noqa: BLE001
                 raise Refuse(ext.cfg.msg["source"]) from None
+        if result is not None and not isinstance(result, str):
+            raise Refuse(ext.cfg.msg["unconfirmed"])
         return "done" if result is None else result
 
 
@@ -165,6 +188,14 @@ class _Tasks:
 
 class CallTimeout(TimeoutError):
     """The relay stopped waiting. The plugin call itself may still be running."""
+
+
+class _AsyncFailure(Exception):
+    """A BaseException that must not escape an asyncio task."""
+
+    def __init__(self, error):
+        self.audit_kind = type(error).__name__
+        super().__init__(self.audit_kind)
 
 
 class _Call:
@@ -287,20 +318,34 @@ class Context:
         return self._extensions.cron_items(issues)
 
     async def run(self, label, fn, *args):
+        state = audit_state()
         try:
             result = await self._extensions.call_plugin_tool(fn, *args)
-        except Refuse as error:
-            audit(label, "error")
-            return {"error": str(error)}
-        except KeyboardInterrupt:
+        except asyncio.CancelledError:
             raise
+        except Refuse as error:
+            if state is not None:
+                record_refusal()
+            else:
+                audit(label, "error")
+            return {"error": str(error)}
         except BaseException as error:  # noqa: BLE001
-            audit(label, type(error).__name__)
+            if state is not None:
+                record_exception(error)
+            else:
+                audit(label, exception_kind(error))
             return {"error": self._cfg.msg["unavailable"]}
         if not isinstance(result, dict):
-            audit(label, "TypeError")
+            if state is not None:
+                record_exception(TypeError("plugins.tools.result"))
+            else:
+                audit(label, "TypeError")
             return {"error": self._cfg.msg["unavailable"]}
-        audit(label, result_kind(result), result_id(result))
+        if state is not None:
+            record_result(result)
+        else:
+            item = result.get("id")
+            audit(label, result_kind(result), item if fixed_id(item) else None)
         return result
 
     def secret(self, name):
@@ -331,6 +376,87 @@ def _signature(fn, *args, key):
         inspect.signature(fn).bind(*args)
     except (TypeError, ValueError):
         raise ValueError(key) from None
+
+
+def _accepts_str(annotation):
+    if annotation is Any or annotation is object or annotation is str:
+        return True
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _accepts_str(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        return any(_accepts_str(arg) for arg in get_args(annotation))
+    return False
+
+
+def _supported_annotation(annotation):
+    if annotation is Any or annotation is object:
+        return True
+    if annotation is None or annotation is NoneType:
+        return True
+    if annotation in (str, int, float, bool):
+        return True
+    if annotation in (list, dict, Mapping):
+        return True
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _supported_annotation(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        return all(_supported_annotation(arg) for arg in get_args(annotation))
+    if origin is Literal:
+        return all(
+            isinstance(value, (str, int, float, bool)) or value is None
+            for value in get_args(annotation)
+        )
+    if origin is list:
+        args = get_args(annotation)
+        return not args or _supported_annotation(args[0])
+    if origin in (dict, Mapping):
+        args = get_args(annotation)
+        if not args:
+            return True
+        key, value = args
+        return _accepts_str(key) and _supported_annotation(value)
+    return False
+
+
+def _mapping_output(annotation):
+    if is_typeddict(annotation):
+        return False
+    if annotation in (dict, Mapping):
+        return True
+    origin = get_origin(annotation)
+    if origin not in (dict, Mapping):
+        return False
+    args = get_args(annotation)
+    if not args:
+        return True
+    if len(args) != 2:
+        return False
+    key, value = args
+    return _accepts_str(key) and _accepts_str(value)
+
+
+def _validate_tool(fn):
+    try:
+        signature = inspect.signature(fn)
+        hints = get_type_hints(fn, include_extras=True)
+    except Exception:  # noqa: BLE001
+        raise ValueError("plugins.tools") from None
+    for parameter in signature.parameters.values():
+        if parameter.annotation is inspect.Parameter.empty:
+            continue
+        annotation = hints.get(parameter.name, parameter.annotation)
+        if not _supported_annotation(annotation):
+            raise ValueError("plugins.tools")
+    if signature.return_annotation is inspect.Signature.empty:
+        raise ValueError("plugins.tools")
+    if not _mapping_output(hints.get("return", signature.return_annotation)):
+        raise ValueError("plugins.tools")
+    try:
+        Tool.from_function(fn)
+    except Exception:  # noqa: BLE001
+        raise ValueError("plugins.tools") from None
 
 
 def _schema_objects(db):
@@ -480,6 +606,7 @@ class Extensions:
                     or (cfg.tools.builtin and name in BUILTIN_TOOL_NAMES)
                 ):
                     raise ValueError("plugins.tools")
+                _validate_tool(fn)
                 self.tool_fns[name] = fn
             self.plugins.append(plugin)
             self._threads[plugin.name] = _PluginThread()
@@ -674,12 +801,8 @@ class Extensions:
             call.run()
 
             def finish():
-                if future.done():
-                    return
-                if call._error is not None:
-                    future.set_exception(call._error)
-                else:
-                    future.set_result(call._value)
+                if not future.done():
+                    future.set_result(None)
 
             try:
                 loop.call_soon_threadsafe(finish)
@@ -692,7 +815,10 @@ class Extensions:
             while not future.done():
                 self._check_deadline()
                 await asyncio.wait((future,), timeout=0.05)
-            return await future
+            try:
+                return call.result(0)
+            except StopIteration as error:
+                raise _AsyncFailure(error) from None
         except BaseException:
             if not future.done():
                 future.cancel()
@@ -701,12 +827,25 @@ class Extensions:
     async def call_plugin_tool(self, fn, *args, **kwargs):
         if inspect.iscoroutinefunction(fn):
             self._check_deadline()
-            task = asyncio.create_task(fn(*args, **kwargs))
+
+            async def invoke():
+                try:
+                    return await fn(*args, **kwargs)
+                except (Refuse, asyncio.CancelledError):
+                    raise
+                except BaseException as error:  # noqa: BLE001
+                    raise _AsyncFailure(error) from None
+
+            task = asyncio.create_task(invoke())
             try:
                 while not task.done():
                     self._check_deadline()
                     await asyncio.wait((task,), timeout=0.05)
                 return await task
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                raise
             except BaseException:
                 if not task.done():
                     task.cancel()
@@ -729,6 +868,8 @@ class Extensions:
                         or not isinstance(q.body, str)
                     ):
                         raise ValueError()
+                    if only is not None and q.id != only:
+                        continue
                     items[q.id] = {
                         "id": q.id,
                         "kind": "inbox",

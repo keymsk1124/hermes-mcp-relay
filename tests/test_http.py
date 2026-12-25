@@ -2433,3 +2433,307 @@ marker = {json.dumps(str(marker))}
             await asyncio.gather(request, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+def test_plugin_tool_direct_errors_and_result_type(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "logs/relay.log"
+        (isolated / "sample_direct.py").write_text(
+            textwrap.dedent(
+                """
+                from typing import Any
+                from hermes_mcp_relay.plugins import Plugin, Refuse
+
+                def create(ctx):
+                    def direct_refuse() -> dict[str, Any]:
+                        \"\"\"Direct refusal.\"\"\"
+                        raise Refuse("safe direct reason")
+
+                    def direct_fail() -> dict[str, Any]:
+                        \"\"\"Direct failure.\"\"\"
+                        raise RuntimeError("private-direct-detail")
+
+                    def non_dict() -> dict[str, Any]:
+                        \"\"\"Wrong runtime type.\"\"\"
+                        return ["not", "a", "dict"]
+
+                    return Plugin(
+                        name="sample_direct",
+                        tools=[direct_refuse, direct_fail, non_dict],
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + f"""
+[log]
+file = {json.dumps(str(log))}
+
+[[plugins]]
+use = "sample_direct:create"
+"""
+        )
+        async with running(path, url, key) as (_, session):
+            requested = await call(session, "direct_refuse")
+            assert requested == {"error": "safe direct reason"}
+            failed = await call(session, "direct_fail")
+            assert failed == {"error": EN["unavailable"]}
+            wrong = await call(session, "non_dict")
+            assert wrong == {"error": EN["unavailable"]}
+        text = log.read_text()
+        assert "tool direct_refuse error -" in text
+        assert "tool direct_fail RuntimeError -" in text
+        assert "tool non_dict TypeError -" in text
+        assert "tool non_dict ok -" not in text
+        assert "private-direct-detail" not in text
+        assert "safe direct reason" not in text
+
+    asyncio.run(scenario())
+
+
+def test_plugin_tool_audit_uses_mcp_name_and_final_result(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "logs/relay.log"
+        (isolated / "sample_flow.py").write_text(
+            textwrap.dedent(
+                """
+                from typing import Any
+                from hermes_mcp_relay.plugins import Plugin, Refuse
+
+                def create(ctx):
+                    def lookup():
+                        return {"id": "t_" + "b" * 16, "status": "done"}
+
+                    def fail():
+                        raise RuntimeError("private-save-detail")
+
+                    async def multi() -> dict[str, Any]:
+                        \"\"\"Two ctx.run calls.\"\"\"
+                        await ctx.run("lookup", lookup)
+                        return await ctx.run("save", fail)
+
+                    async def after() -> dict[str, Any]:
+                        \"\"\"Formatting failure after ctx.run.\"\"\"
+                        data = await ctx.run("lookup", lookup)
+                        return {"value": data["missing"]}
+
+                    async def refuse_id(id: str) -> dict[str, Any]:
+                        \"\"\"Refuse with an ID argument.\"\"\"
+                        def inner(value):
+                            raise Refuse("safe lookup refusal")
+
+                        return await ctx.run("lookup", inner, id)
+
+                    return Plugin(
+                        name="sample_flow",
+                        tools=[multi, after, refuse_id],
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + f"""
+[log]
+file = {json.dumps(str(log))}
+
+[[plugins]]
+use = "sample_flow:create"
+"""
+        )
+        fixed = "t_" + "c" * 16
+        secret = "ghp_REFUSE_SECRET_1234567890"
+        async with running(path, url, key) as (_, session):
+            assert await call(session, "multi") == {"error": EN["unavailable"]}
+            assert await call(session, "after") == {"error": EN["unavailable"]}
+            assert await call(session, "refuse_id", id=fixed) == {
+                "error": "safe lookup refusal"
+            }
+            assert await call(session, "refuse_id", id=secret) == {
+                "error": "safe lookup refusal"
+            }
+        lines = [
+            line for line in log.read_text().splitlines() if line.startswith("tool ")
+        ]
+        assert lines == [
+            "tool multi RuntimeError -",
+            "tool after KeyError -",
+            f"tool refuse_id error {fixed}",
+            "tool refuse_id error -",
+        ]
+        text = log.read_text()
+        assert "private-save-detail" not in text
+        assert secret not in text
+
+    asyncio.run(scenario())
+
+
+def test_audit_log_redacts_user_inputs_and_unknown_tools(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "logs/relay.log"
+        (isolated / "sample_echo.py").write_text(
+            textwrap.dedent(
+                """
+                from typing import Any
+                from hermes_mcp_relay.plugins import Plugin, Question
+
+                class Box:
+                    prefix = "ask-"
+                    checked = True
+
+                    def questions(self):
+                        return [Question("ask-1", "title", "body")]
+
+                    def answer(self, id, answer):
+                        return "saved"
+
+                def create(ctx):
+                    def echo_id(id: str) -> dict[str, Any]:
+                        \"\"\"Echo an ID.\"\"\"
+                        return {"id": id, "status": "done"}
+
+                    return Plugin(
+                        name="sample_echo", tools=[echo_id], inboxes=[Box()]
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + f"""
+[log]
+file = {json.dumps(str(log))}
+
+[[plugins]]
+use = "sample_echo:create"
+"""
+        )
+        fixed = "t_" + "d" * 16
+        async with running(path, url, key) as (_, session):
+            rejected = await session.call_tool(
+                "get_result", {"id": "ghp_ABCDEFGHIJKLMNOP1234567890"}
+            )
+            assert rejected.isError
+            unknown = await session.call_tool("sk-live-TOOLNAMESECRET123456", {})
+            assert unknown.isError
+            secret = "ghp_ECHO_SECRET_1234567890"
+            assert await call(session, "echo_id", id=secret) == {
+                "id": secret,
+                "status": "done",
+            }
+            assert await call(session, "echo_id", id=fixed) == {
+                "id": fixed,
+                "status": "done",
+            }
+            assert await call(session, "echo_id", id="ask-1") == {
+                "id": "ask-1",
+                "status": "done",
+            }
+            assert await call(session, "echo_id", id="ask-ghp_SECRET_1234567890") == {
+                "id": "ask-ghp_SECRET_1234567890",
+                "status": "done",
+            }
+        text = log.read_text()
+        lines = [line for line in text.splitlines() if line.startswith("tool ")]
+        assert lines == [
+            "tool get_result invalid -",
+            "tool ? invalid -",
+            "tool echo_id done -",
+            f"tool echo_id done {fixed}",
+            "tool echo_id done ask-1",
+            "tool echo_id done -",
+        ]
+        for value in (
+            "ghp_ABCDEFGHIJKLMNOP1234567890",
+            "sk-live-TOOLNAMESECRET123456",
+            "ghp_ECHO_SECRET_1234567890",
+            "ask-ghp_SECRET_1234567890",
+        ):
+            assert value not in text
+
+    asyncio.run(scenario())
+
+
+def test_plugin_tool_exceptions_do_not_stop_relay(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        (isolated / "sample_quit.py").write_text(
+            textwrap.dedent(
+                """
+                import sys
+                from typing import Any
+                from hermes_mcp_relay.plugins import Plugin
+
+                def create(ctx):
+                    async def quit_tool() -> dict[str, Any]:
+                        \"\"\"Exit.\"\"\"
+                        sys.exit(3)
+
+                    async def async_ctx_quit() -> dict[str, Any]:
+                        \"\"\"Exit inside ctx.run.\"\"\"
+                        async def bad():
+                            sys.exit(3)
+
+                        return await ctx.run("lookup", bad)
+
+                    def stop_tool() -> dict[str, Any]:
+                        \"\"\"StopIteration.\"\"\"
+                        raise StopIteration()
+
+                    return Plugin(
+                        name="sample_quit",
+                        tools=[quit_tool, async_ctx_quit, stop_tool],
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + """
+[[plugins]]
+use = "sample_quit:create"
+"""
+        )
+        async with serving(path, url, key) as process:
+            assert await post_tool(url, key, "quit_tool") == {
+                "error": EN["unavailable"]
+            }
+            assert await post_tool(url, key, "async_ctx_quit") == {
+                "error": EN["unavailable"]
+            }
+            assert await post_tool(url, key, "stop_tool") == {
+                "error": EN["unavailable"]
+            }
+            assert (await post_tool(url, key, "list_agents"))["agents"]
+            process.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), 5)
+            assert process.returncode == 0
+
+    asyncio.run(scenario())
+
+
+def test_standard_tool_exception_type_in_audit_log(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "logs/relay.log"
+        path.write_text(
+            path.read_text()
+            + f"""
+[log]
+file = {json.dumps(str(log))}
+"""
+        )
+        async with running(path, url, key) as (_, session):
+            ledger = isolated / ".local/state/hermes-mcp-relay/ledger.sqlite"
+            ledger.chmod(0o400)
+            try:
+                assert await call(session, "list_items") == {"error": EN["unavailable"]}
+            finally:
+                ledger.chmod(0o600)
+        assert "tool list_items OperationalError -" in log.read_text()
+
+    asyncio.run(scenario())

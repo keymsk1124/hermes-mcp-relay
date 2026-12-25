@@ -13,7 +13,7 @@ from contextlib import closing
 import pytest
 import uvicorn
 
-from hermes_mcp_relay import cli, config, lane, notify, plugins, profiles
+from hermes_mcp_relay import cli, config, lane, notify, plugins, profiles, tools
 from hermes_mcp_relay.ledger import SCHEMA_VERSION, Ledger
 from hermes_mcp_relay.messages import EN, Refuse
 from hermes_mcp_relay.plugins import Extensions, Plugin, Question, Worker
@@ -1916,7 +1916,10 @@ def test_context_inbox_and_cron(isolated, monkeypatch):
         checked = True
 
         def questions(self):
-            return [Question("note-1", "title", "body")]
+            return [
+                Question("note-1", "title", "body"),
+                Question("note-2", "second", "other"),
+            ]
 
         def answer(self, id, answer):
             return "saved"
@@ -1939,14 +1942,72 @@ def test_context_inbox_and_cron(isolated, monkeypatch):
     extensions = Extensions(cfg, root=isolated / "state")
     ctx = extensions.contexts[0]
     issues = {}
-    questions = list(ctx.inbox.questions(issues))
-    assert [q["id"] for q in questions] == ["note-1"]
+    questions = ctx.inbox.questions(issues)
+    assert isinstance(questions, list)
+    assert [q["id"] for q in questions] == ["note-1", "note-2"]
+    assert [q["id"] for q in ctx.inbox.questions(issues, only="note-1")] == ["note-1"]
     assert issues == {}
     assert ctx.inbox.answer("note-1", "value") == "saved"
     items = list(ctx.cron())
     assert [(item["id"], item["title"]) for item in items] == [
         ("job-123456abcdef", "Job")
     ]
+
+
+def test_inbox_questions_releases_lock_before_iteration(isolated, monkeypatch):
+    class Box:
+        prefix = "note-"
+        checked = True
+
+        def questions(self):
+            return [
+                Question("note-1", "first", "body"),
+                Question("note-2", "second", "body"),
+            ]
+
+        def answer(self, id, answer):
+            return "saved"
+
+    extensions = make_extensions(
+        isolated, monkeypatch, Plugin(name="sample_lock", inboxes=[Box()])
+    )
+    ctx = extensions.contexts[0]
+
+    async def scenario():
+        def answer(item_id):
+            return {"status": ctx.inbox.answer(item_id, "value")}
+
+        async with asyncio.timeout(1):
+            for item in ctx.inbox.questions({}):
+                assert await ctx.run("answer", answer, item["id"]) == {
+                    "status": "saved"
+                }
+
+    asyncio.run(scenario())
+
+
+def test_context_cron_records_issues(isolated, monkeypatch, caplog):
+    monkeypatch.setitem(
+        globals(),
+        "sample_cron_plugin",
+        lambda ctx: Plugin(name="sample_cron"),
+    )
+    cfg = config.Config(
+        agents={"allow": ["default"]},
+        cron={"agents": ["default"]},
+        plugins=[{"use": f"{__name__}:sample_cron_plugin"}],
+    )
+    cron = cfg.hermes.root / "cron"
+    cron.mkdir()
+    (cron / "jobs.json").write_text("{")
+    extensions = Extensions(cfg, root=isolated / "state")
+    ctx = extensions.contexts[0]
+    issues = {}
+    assert list(ctx.cron(issues)) == []
+    assert issues == {"cron/default": EN["profile"]}
+    with caplog.at_level("WARNING", logger="hermes_mcp_relay.plugins"):
+        assert list(ctx.cron()) == []
+    assert "cron unavailable default" in caplog.text
 
 
 def test_context_run_results_thread_and_audit(isolated, monkeypatch, caplog):
@@ -2025,3 +2086,194 @@ def test_inbox_requires_checked(isolated, monkeypatch):
             monkeypatch,
             Plugin(name="sample_checked", inboxes=[Box()]),
         )
+
+
+def test_context_run_async_cancellation_and_stopiteration(isolated, monkeypatch):
+    extensions = make_extensions(isolated, monkeypatch, Plugin(name="sample_run"))
+    ctx = extensions.contexts[0]
+
+    async def scenario():
+        async def ok():
+            return {"id": "t_" + "a" * 16, "status": "done"}
+
+        assert await ctx.run("sample_async", ok) == {
+            "id": "t_" + "a" * 16,
+            "status": "done",
+        }
+
+        def stop():
+            raise StopIteration()
+
+        async with asyncio.timeout(1):
+            assert await ctx.run("sample_stop", stop) == {"error": EN["unavailable"]}
+
+        async def quit_():
+            raise SystemExit(3)
+
+        assert await ctx.run("sample_quit", quit_) == {"error": EN["unavailable"]}
+
+        def slow():
+            time.sleep(0.5)
+            return {"status": "done"}
+
+        try:
+            async with asyncio.timeout(0.05):
+                await ctx.run("sample_cancel", slow)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("cancellation was swallowed")
+
+    asyncio.run(scenario())
+
+
+def test_async_tool_respects_running_deadline(isolated, monkeypatch):
+    extensions = make_extensions(isolated, monkeypatch, Plugin(name="sample_run"))
+    ctx = extensions.contexts[0]
+
+    async def slow():
+        await asyncio.sleep(0.4)
+        return {"status": "done"}
+
+    extensions.deadline = time.monotonic() + 0.1
+    started = time.monotonic()
+    assert asyncio.run(ctx.run("sample_async_deadline", slow)) == {
+        "error": EN["unavailable"]
+    }
+    assert time.monotonic() - started < 0.3
+
+
+def test_builtin_safe_records_exception_type():
+    class FakeService:
+        msg = EN
+
+        def agents(self):
+            raise sqlite3.OperationalError("private db detail")
+
+    async def scenario():
+        list_agents = tools.builtin_tools(FakeService())[0]
+        token = tools.begin_audit()
+        try:
+            assert await list_agents() == {"error": EN["unavailable"]}
+            assert tools.audit_state().exception_kind == "OperationalError"
+        finally:
+            tools.end_audit(token)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def bad(value: str) -> str:\n    return value",
+        "def bad() -> list[dict]:\n    return []",
+        (
+            "from typing import TypedDict\n"
+            "class Result(TypedDict):\n"
+            "    value: str\n"
+            "def bad() -> Result:\n"
+            "    return {'value': 'x'}"
+        ),
+        (
+            "from enum import Enum\n"
+            "class Color(Enum):\n"
+            "    RED = 'red'\n"
+            "def bad(color: Color) -> dict[str, Any]:\n"
+            "    return {}"
+        ),
+        (
+            "from datetime import date\n"
+            "def bad(day: date) -> dict[str, Any]:\n"
+            "    return {}"
+        ),
+        "def bad(pair: tuple[int, int]) -> dict[str, Any]:\n    return {}",
+    ],
+)
+def test_plugin_tool_unsupported_annotations_rejected(isolated, monkeypatch, body):
+    mod = module(
+        isolated,
+        monkeypatch,
+        f"""
+        from typing import Any
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            {textwrap.indent(textwrap.dedent(body), "            ").strip()}
+            return Plugin(name="sample_bad_tool", tools=[bad])
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    with pytest.raises(ValueError, match="plugins.tools"):
+        Extensions(config.load(path), path=path, root=isolated / "state")
+
+
+def test_plugin_tool_supported_annotations_accepted(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from typing import Any, Literal, Optional
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            def sample(
+                name: str,
+                count: int = 0,
+                tags: list[str] | None = None,
+                kind: Literal["a", "b"] = "a",
+                extra: Optional[dict[str, Any]] = None,
+            ) -> dict[str, Any]:
+                \"\"\"Sample tool.\"\"\"
+                return {"name": name}
+
+            return Plugin(name="sample_good_tool", tools=[sample])
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    extensions = Extensions(config.load(path), path=path, root=isolated / "state")
+    assert list(extensions.tool_fns) == ["sample"]
+
+
+def test_check_rejects_invalid_tool_definition(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            def bad(value: str) -> str:
+                return value
+
+            return Plugin(name="sample_bad_check_tool", tools=[bad])
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    before = {str(p.relative_to(isolated)) for p in isolated.rglob("*")}
+    result = run_cli(isolated, "check", "--config", str(path))
+    after = {str(p.relative_to(isolated)) for p in isolated.rglob("*")}
+    assert result.returncode != 0
+    assert "plugins.tools" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert before == after

@@ -340,3 +340,13 @@ def test_cron_silent_texts_do_not_silence_other_output(scheduled):
     cfg.cron.silent_texts = ["変化なし"]
     events = list(notify.routine_events(cfg, "default", 0))
     assert [(item, event) for item, event, _, _ in events] == [("job-" + JOB, "done")]
+
+
+def test_cron_silent_texts_trim_output_and_config(scheduled):
+    cfg, _ = scheduled(archive("  変化なし \n"))
+    assert config.Config(cron={"silent_texts": ["  変化なし  "]}).cron.silent_texts == [
+        "変化なし"
+    ]
+    cfg.cron.silent_texts = ["変化なし"]
+    events = list(notify.routine_events(cfg, "default", 0))
+    assert [(item, event) for item, event, _, _ in events] == [("job-" + JOB, "silent")]
