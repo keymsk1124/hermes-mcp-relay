@@ -531,7 +531,20 @@ def test_ledger_api_rows_changes_and_hide(service):
 def test_hidden_requests_not_notified(service, isolated):
     path = isolated / "config.toml"
     config.init(path)
-    worker = notify.Notifier(service.cfg, path, service.ledger)
+
+    class DummyDestination:
+        name = "dummy"
+        give_up_after = 60
+
+        def target(self):
+            return "dummy"
+
+        def send(self, notice):
+            return "sent"
+
+    worker = notify.Notifier(
+        service.cfg, path, service.ledger, {"dummy": DummyDestination()}
+    )
     key = service.submit("title", "text", "notify-1")["id"]
     ask(service, key)
     assert any(item == key for item, *_ in worker.events(0, set()))

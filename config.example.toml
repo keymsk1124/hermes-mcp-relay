@@ -27,11 +27,19 @@ file = ""  # Optional rotating log file
 
 # [[plugins]]
 # use = "hermes_mcp_relay.destinations:webhook"
-# secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+# secrets = ["WEBHOOK_URL", "WEBHOOK_KEY"]
+# [plugins.settings]
+# name = "ops_webhook"
+# url_secret = "WEBHOOK_URL"
+# key_secret = "WEBHOOK_KEY"
 #
 # [[plugins]]
 # use = "hermes_mcp_relay.destinations:apps_script"
-# secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+# secrets = ["APPS_URL", "APPS_KEY"]
+# [plugins.settings]
+# name = "ops_apps_script"
+# url_secret = "APPS_URL"
+# key_secret = "APPS_KEY"
 #
 # [[plugins]]
 # use = "module:factory"

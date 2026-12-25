@@ -20,6 +20,23 @@ DAY = 86400
 BUSY_TIMEOUT = 15
 RETRY = {"busy", "network"}
 SCHEMA_VERSION = 1
+KNOWN_RESULTS = {
+    "sent",
+    "busy",
+    "network",
+    "paused",
+    "format",
+    "rejected",
+    "redirect",
+    "key",
+    "limit",
+    "expired",
+    "inactive",
+    "baseline",
+    "silent",
+    "error",
+    "other",
+}
 NOTICE_COLUMNS = {
     "destination",
     "once_key",
@@ -121,24 +138,27 @@ class Notifier:
         self._init_store()
 
     def _init_store(self):
+        if not self.destinations:
+            return
         with closing(
             sqlite3.connect(self.store, timeout=BUSY_TIMEOUT, isolation_level=None)
         ) as db:
             version = db.execute("pragma user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise ValueError("notify version")
-            if version < SCHEMA_VERSION:
-                db.execute("begin immediate")
-                try:
+            db.execute("begin immediate")
+            try:
+                if version < SCHEMA_VERSION:
                     version = db.execute("pragma user_version").fetchone()[0]
                     if version < SCHEMA_VERSION:
                         self._migrate(db)
                         db.execute(f"pragma user_version = {SCHEMA_VERSION}")
-                    db.execute("commit")
-                except BaseException:
-                    if db.in_transaction:
-                        db.execute("rollback")
-                    raise
+                self._prune(db)
+                db.execute("commit")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("rollback")
+                raise
 
     def _migrate(self, db):
         tables = {
@@ -171,7 +191,7 @@ class Notifier:
                destination text primary key, start real not null,
                enabled integer not null)"""
         )
-        names = list(self.destinations) or [""]
+        names = list(self.destinations)
         if old_notices:
             for name in names:
                 db.execute(
@@ -187,16 +207,18 @@ class Notifier:
             for name in names:
                 db.execute(
                     """insert into window(destination,start,enabled)
-                       select ?,start,enabled from window_v0""",
+                       select ?,start,enabled from window_v0 limit 1""",
                     (name,),
                 )
             db.execute("drop table window_v0")
 
-    def _secrets_mtime(self):
-        try:
-            return self.path.with_name("secrets.env").stat().st_mtime
-        except OSError:
-            return time.time()
+    def _prune(self, db):
+        names = list(self.destinations)
+        if not names:
+            return
+        marks = ",".join("?" * len(names))
+        db.execute(f"delete from notices where destination not in ({marks})", names)
+        db.execute(f"delete from window where destination not in ({marks})", names)
 
     def events(self, cutoff, seen):
         for profile in self.cfg.scheduled:
@@ -255,9 +277,7 @@ class Notifier:
 
     def collect(self, db, cutoff, now, baseline=False, destinations=None):
         names = (
-            list(destinations)
-            if destinations is not None
-            else (list(self.destinations) or [""])
+            list(destinations) if destinations is not None else list(self.destinations)
         )
         for destination in names:
             seen = {
@@ -290,6 +310,8 @@ class Notifier:
 
     def tick(self, now, baseline_only=False, stop_event=None):
         stop = self.stop_event if stop_event is None else stop_event
+        if not self.destinations:
+            return
         if stop.is_set():
             return
         with closing(
@@ -349,7 +371,7 @@ class Notifier:
                     db.commit()
                 return
             if not enabled:
-                start = max(start, min(now, self._secrets_mtime()))
+                start = now
                 db.execute(
                     "update window set enabled=1,start=? where destination=?",
                     (start, name),
@@ -429,11 +451,14 @@ class Notifier:
                         "notify send_invalid %s %s", name, type(result).__name__
                     )
                     result = "error"
+                if result not in KNOWN_RESULTS:
+                    result = "other"
             LOG.info("notify %s %s %s %s", name, item, event, result)
             delay = min(1800, 30 * 2 ** min(attempts, 6))
+            due_at = max(now, time.time()) + delay
             db.execute(
                 """update notices set result=?,attempts=attempts+1,due=?
                    where destination=? and once_key=?""",
-                ("pending" if result in RETRY else result, now + delay, name, once),
+                ("pending" if result in RETRY else result, due_at, name, once),
             )
             db.commit()

@@ -55,6 +55,7 @@ class Notice:
 
 
 class Destination(Protocol):
+    name: str
     give_up_after: float
 
     def target(self) -> str | None: ...
@@ -356,13 +357,11 @@ class Extensions:
                 plugin.name
             ):
                 raise ValueError("plugins.name")
-            if plugin.destinations:
-                if not isinstance(plugin.destinations, Sequence) or isinstance(
-                    plugin.destinations, (str, bytes)
-                ):
-                    raise ValueError("plugins.destinations")
-                if len(plugin.destinations) > 1 or plugin.name in self.destinations:
-                    raise ValueError("plugins.destinations")
+            if plugin.destinations and (
+                not isinstance(plugin.destinations, Sequence)
+                or isinstance(plugin.destinations, (str, bytes))
+            ):
+                raise ValueError("plugins.destinations")
             if any(
                 plugin.name == old
                 or plugin.name.startswith(old + "_")
@@ -374,6 +373,13 @@ class Extensions:
             context._data_dir = plugins_root / plugin.name
             context._ready = True
             self._validate(plugin, cfg)
+            destination_names = [
+                destination.name for destination in plugin.destinations
+            ]
+            if len(set(destination_names)) != len(destination_names) or any(
+                name in self.destinations for name in destination_names
+            ):
+                raise ValueError("plugins.destinations")
             if plugin.messages:
                 for key, value in plugin.messages.items():
                     if key in overrides:
@@ -403,7 +409,7 @@ class Extensions:
                 self.sources[prefix] = inbox
             self.plugins.append(plugin)
             for destination in plugin.destinations:
-                self.destinations[plugin.name] = destination
+                self.destinations[destination.name] = destination
             self._threads[plugin.name] = _PluginThread()
             self.contexts.append(context)
         cfg.override_messages(overrides)
@@ -430,6 +436,9 @@ class Extensions:
         if plugin.turns is not None:
             raise ValueError("plugins.turns")
         for destination in plugin.destinations:
+            name = getattr(destination, "name", None)
+            if not isinstance(name, str) or not PLUGIN_NAME.fullmatch(name):
+                raise ValueError("plugins.destinations")
             if not callable(getattr(destination, "target", None)) or not callable(
                 getattr(destination, "send", None)
             ):

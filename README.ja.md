@@ -85,7 +85,7 @@ API キーを交換するには、リポジトリのルートで `uv run hermes-
 
 通知には専用の鍵を用意します。通知対象は依頼と定期ジョブです。受信箱の質問は通知されないので一覧で確認してください。通知内容は項目 ID、状態（`done`、`failed`、`question`）、`once` です。`once` は依頼では依頼 ID と `turn` の組ごと、定期ジョブでは実行ごとに一意です。返事待ちから `done` または `failed` に移った出来事は `silent` として記録し、完了の通知は送りません。同じ `turn` の質問の通知が再送待ちだった場合は、完了後に送らず `inactive` にします。本文は `get_result` で取得します。依頼 ID は `t_` に英小文字の16進数6〜32桁を続けた形です。`job-` に16進数12桁を続けた ID は常に最新の定期ジョブ結果を指すため、通知から取得までの間に内容が変わることがあります。
 
-送り先はプラグインとして `[[plugins]]` に書きます。同梱の `hermes_mcp_relay.destinations:webhook` と `hermes_mcp_relay.destinations:apps_script` は、どちらも `secrets = ["NOTIFY_URL", "NOTIFY_KEY"]` の宣言を必要とします。
+送り先はプラグインとして `[[plugins]]` に書きます。同梱の `hermes_mcp_relay.destinations:webhook` と `hermes_mcp_relay.destinations:apps_script` は、`[plugins.settings]` で `name`、`url_secret`、`key_secret` を任意に指定できます。省略時の既定は、`name` が `webhook` / `apps_script`、`url_secret` が `"NOTIFY_URL"`、`key_secret` が `"NOTIFY_KEY"` です。未知の設定キーは `plugins.settings` として拒否します。`name` はプラグイン名と `Destination.name` の両方に使い、`url_secret` と `key_secret` は `secrets` に宣言した秘密の名前を指定します。形式の誤りを返すときのキー名にも指定した秘密の名前を使います。送り先が1つの設定は既定のまま動きます。
 
 ```toml
 [[plugins]]
@@ -93,14 +93,34 @@ use = "hermes_mcp_relay.destinations:webhook"
 secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
 ```
 
-複数のプラグインを並べて複数の送り先へ同時に送れます。送り先の名前はプラグインの `name` です。名前が重なった場合や、1つのプラグインが2つ以上の送り先を出す場合は起動前に拒否します。検出、重複の防止、再送間隔、停止中の扱いは中核が持ち、`notices` に送り先ごとの `once`、再送、打ち切り、一時停止を記録します。片方の送り先の設定の誤りや送信の失敗は、もう片方の送り先の送信や再送に影響しません。
+複数のプラグインを並べて複数の送り先へ同時に送れます。それぞれ別の秘密名を指定する例です。同じ同梱の種類を2つ並べるときも、`name` と秘密名を別にします。
 
-- **Webhook** — `hermes_mcp_relay.destinations:webhook` を設定し、`NOTIFY_URL` に HTTPS の送信先を指定します。ループバックに限り HTTP も使えます。`NOTIFY_KEY` は24〜64バイトの乱数を標準 Base64 で表し、先頭に `whsec_` を付けます。`id`、`event`、`once` を含む JSON の POST 本文をそのまま使い、[Standard Webhooks v1](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) に従って検証します。`webhook-id.webhook-timestamp.raw_body` の HMAC-SHA256 と `webhook-signature` を照合し、古い時刻の通知を拒否し、`webhook-id`（`once` と同じ）で重複を除きます。2xx は成功、通信障害と 408、429、5xx は初回の試行から最長24時間まで再送します。転送など、それ以外の応答では再送しません。
-- **Apps Script** — [notify.gs](examples/apps-script/notify.gs) をコピーし、スクリプト プロパティに `RECIPIENT` と `NOTIFY_KEY` を登録します。`authorize` を実行し、ウェブアプリの「アクセスできるユーザー」を「全員（Anyone）」にしてデプロイします。スクリプトが通知鍵を検証します。中継には `hermes_mcp_relay.destinations:apps_script` を設定し、同じ通知鍵とデプロイ先 `https://script.google.com/macros/s/DEPLOYMENT_ID/exec` を `NOTIFY_URL` に指定します。`key`、`id`、`event`、`once` を POST し、`script.googleusercontent.com` への 302 に限り、新しい GET で一度だけ転送をたどります。この例では重複を防ぐために `once` の値を最長6時間保存します。メールの送信は1日60通までです。上限を超えた通知は中継が破棄し、ログに `limit` と記録します。初回の試行から5時間で再送を打ち切ります。
+```toml
+[[plugins]]
+use = "hermes_mcp_relay.destinations:webhook"
+secrets = ["WEBHOOK_URL", "WEBHOOK_KEY"]
+[plugins.settings]
+name = "ops_webhook"
+url_secret = "WEBHOOK_URL"
+key_secret = "WEBHOOK_KEY"
 
-初回起動時は過去の分を通知しません。その後は中継が停止していた間の履歴を最大24時間さかのぼります。定期ジョブの `[SILENT]` は通知しません。再送間隔は30秒から倍ずつ延ばし、最長30分です。再送は送り先の `give_up_after` を過ぎたら打ち切り、記録は出来事から24時間で削除します。通知が重複する場合があります。
+[[plugins]]
+use = "hermes_mcp_relay.destinations:apps_script"
+secrets = ["APPS_URL", "APPS_KEY"]
+[plugins.settings]
+name = "ops_apps_script"
+url_secret = "APPS_URL"
+key_secret = "APPS_KEY"
+```
 
-通知を一時停止して再送待ちを取り消すには、同梱の送り先では `NOTIFY_URL` を空にします（プラグインの `target()` が `None` を返す間は一時停止します）。中継は約2秒ごとに `secrets.env` を読み直して送り先の状態を確かめます。送信中の場合はその送信が終わってから読み直します。中継を起動したまま1分待ってから設定を戻してください。中継が一時停止を検知してから再開するまでの出来事は通知しません。一時停止は送り先ごとに管理され、別の送り先は止まりません。
+送り先の名前は `Destination.name` です。1つのプラグインが複数の送り先を返すこともできます。全プラグインを通じて `Destination.name` が重なった場合は起動前に `plugins.destinations` で拒否します。検出、重複の防止、再送間隔、停止中の扱いは中核が持ち、`notices` に送り先ごとの `once`、再送、打ち切り、一時停止を記録します。片方の送り先の設定の誤りや送信の失敗は、もう片方の送り先の送信や再送に影響しません。通知は1本のスレッドで全送り先を順に処理するため、独自の送り先の `target()` と `send()` には短い通信の時間上限を必ず設けてください。
+
+- **Webhook** — `hermes_mcp_relay.destinations:webhook` を設定し、`url_secret`（既定 `NOTIFY_URL`）に HTTPS の送信先を指定します。ループバックに限り HTTP も使えます。`key_secret`（既定 `NOTIFY_KEY`）は24〜64バイトの乱数を標準 Base64 で表し、先頭に `whsec_` を付けます。`id`、`event`、`once` を含む JSON の POST 本文をそのまま使い、[Standard Webhooks v1](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) に従って検証します。`webhook-id.webhook-timestamp.raw_body` の HMAC-SHA256 と `webhook-signature` を照合し、古い時刻の通知を拒否し、`webhook-id`（`once` と同じ）で重複を除きます。2xx は成功、通信障害と 408、429、5xx は出来事の発生から最長24時間まで再送します。転送など、それ以外の応答では再送しません。
+- **Apps Script** — [notify.gs](examples/apps-script/notify.gs) をコピーし、スクリプト プロパティに `RECIPIENT` と `NOTIFY_KEY` を登録します。`authorize` を実行し、ウェブアプリの「アクセスできるユーザー」を「全員（Anyone）」にしてデプロイします。スクリプトが通知鍵を検証します。中継には `hermes_mcp_relay.destinations:apps_script` を設定し、同じ通知鍵を `key_secret`（既定 `NOTIFY_KEY`）、デプロイ先 `https://script.google.com/macros/s/DEPLOYMENT_ID/exec` を `url_secret`（既定 `NOTIFY_URL`）に指定します。`key`、`id`、`event`、`once` を POST し、`script.googleusercontent.com` への 302 に限り、新しい GET で一度だけ転送をたどります。この例では重複を防ぐために `once` の値を最長6時間保存します。メールの送信は1日60通までです。上限を超えた通知は中継が破棄し、ログに `limit` と記録します。初回の試行から5時間で再送を打ち切ります。
+
+初回起動時は過去の分を通知しません。その後は中継が停止していた間の履歴を最大24時間さかのぼります。定期ジョブの `[SILENT]` は通知しません。再送間隔は30秒から倍ずつ延ばし、最長30分です。再送は送り先の `give_up_after` を過ぎたら打ち切り、記録は出来事から24時間で削除します。`give_up_after` が24時間より長い送り先でも、記録は出来事から24時間で消えるため、再送は出来事の発生から最長24時間で打ち切られます。通知が重複する場合があります。
+
+通知を一時停止して再送待ちを取り消すには、同梱の送り先では `url_secret` に指定した秘密の値を空にします（既定は `NOTIFY_URL`）。プラグインの `target()` が `None` を返す間は一時停止します。中継は約2秒ごとに送り先の `target()` を呼び、そのたびに `ctx.secret()` が `secrets.env` を読み直します。送信中の場合はその送信が終わってから読み直します。中継を起動したまま1分待ってから設定を戻してください。中継が一時停止を検知してから再開するまでの出来事は通知しません。再開を検知した時点から新しい出来事を対象にします。一時停止は送り先ごとに管理され、別の送り先は止まりません。
 
 中継は待ち受け先、起動時の警告、運用上の警告、通知の送信をロガーを通して標準エラー出力に書き出します。`log.file` を指定すると、同じログを回転するファイル（1ファイル128 KiB、最大3バックアップ）にも書き出します。ログには項目 ID、イベント、結果コード、プラグイン名と送り先名、プロファイル名、例外の種別を含むことがあります。届かないときは Webhook の `rejected` や Apps Script の `key` を確認してください。ログに依頼文、引数、秘密の値、通知先 URL、鍵は含めません。
 
@@ -126,7 +146,7 @@ key = "value"
 - `messages` は、設定した言語の中核の文言（返事待ちの印である `marker` を含む）を差し替えます。キーは中核にあるキーに限り、2つのプラグインが同じキーを差し替えることはできません。プラグイン読み込み前に使うキー（`init`、`rotate-key`、`paused`、`disabled`、`config`）は差し替えられません。既定の文に差し込み欄があるキーは、差し替えた文の欄の集合を既定と完全に一致させます。欄のないキーは `format` を通らないため波かっこを許します。`marker` は空でない1行で、前後に空白を付けません。
 - `checks` は同期関数 `(agent, text) -> str | None` の列です。件名と本文をまとめた文字列か返信を受け取り、拒否理由または `None` を返します。受信箱への返信ではエージェントの ID は空文字列です。例外を出すか時間の上限を超えると、その依頼や返信は受け付けません。
 - `inboxes` は `prefix`、`Question(id, title, body)` を列挙する `questions()`、回答を記録する `answer(id, answer)` を持つ受信箱です。ID は指定の接頭辞で始めます。接頭辞同士や `t_`、`job-` と前方一致するものは使えません。回答の保存と質問の終了は情報源側で一度に確定してください。`questions()` が例外（`SystemExit` を含む）を出すか時間の上限を超えた情報源は `attention` に出し、他の結果はそのまま返します。`answer()` が時間の上限を超えたときは、保存済みの場合があるため、失敗とは別に「反映されたか確認できない」という文を `error` で返します。
-- `destinations` は `Destination` の列です。各 `Destination` は `give_up_after`（初回の試行からの秒数）、`target()`、`send(notice)` を持ちます。`Notice` は `id`、`event`、`once` だけを渡し、件名と本文は渡しません。`target()` が `None` を返す間は一時停止し、形式の誤りは `ValueError` にします。`send()` は成功で `"sent"`、再送するなら `"busy"` か `"network"`、それ以外は打ち切りとして返します。検出、重複の防止、再送間隔、打ち切りの期限、停止中の扱いは中核が持ちます。送り先の名前はプラグインの `name` です。複数のプラグインが送り先を出せますが、名前の重複と、1つのプラグインが2つ以上の送り先を出すことは起動前に拒否します。
+- `destinations` は `Destination` の列です。各 `Destination` は `name`（`^[a-z][a-z0-9_]{0,31}$`）、`give_up_after`（初回の試行からの秒数）、`target()`、`send(notice)` を持ちます。`Notice` は `id`、`event`、`once` だけを渡し、件名と本文は渡しません。`target()` が `None` を返す間は一時停止し、形式の誤りは `ValueError` にします。`send()` は成功で `"sent"`、再送するなら `"busy"` か `"network"`、それ以外は打ち切りとして返します。検出、重複の防止、再送間隔、打ち切りの期限、停止中の扱いは中核が持ちます。1つのプラグインが複数の `Destination` を返すことができ、全プラグインを通じた `name` の重複は起動前に `plugins.destinations` で拒否します。通知は1本のスレッドで全送り先を共有するので、`target()` と `send()` には短い通信の時間上限を必ず設けてください。
 - `workers` は `Worker(every, fn)` の列です。1つにつき1スレッドで動かし、起動直後に初回を呼び、その後は呼び出しが終わってから `every` 秒後に次の回を呼びます。`SystemExit` を含む例外は種別だけを記録し、次の回に続けます。
 - `schema(db)` は台帳を開いた直後（状態のディレクトリを準備した後）に1つのトランザクションで呼びます。名前と対象の表（`tbl_name`）が `<name>_` で始まる表・索引・ビュー・トリガーだけを作成・変更・削除できます。実行中は `executescript()`、`commit()`、トランザクション文と、値を設定する pragma を拒否します。`table_info` など読むだけの pragma は使えます。それ以外の表・索引・ビュー・トリガーか `user_version` を変えた場合と、`db` の `row_factory`・`text_factory` を変えたり `db` を閉じたりした場合は、すべてのスキーマ変更を巻き戻し、設定エラーで終了します。判定には SQL の `LIKE` を使わず前後をそのまま比較します。中核の表の行の書き換えは検出も防止もしません。プラグインは中継と同じプロセスで動くためです。
 - `start` は待ち受けポートと台帳のロックを取った後、MCP の受付を始める前に、書いた順に呼びます。ふだんは時間の上限がなく、終わるまで次へ進みません。`start` が失敗したプラグイン自身の `stop` は呼ばれないため、途中まで確保したものはそのプラグインが自分で片付けます。起動済みのプラグインは逆順に `stop` して終了します。`start` の途中でシグナルを受けた場合は、その `start` が終わるのを最大3秒待ちます。残りの `start` は呼ばず、起動が完了したプラグインを、待っている間に完了したものも含めて逆順に `stop` します。3秒で終わらないか失敗した `start` は、プラグイン名と例外の種別をログに残し、そのプラグインの `stop` は呼びません。
@@ -155,11 +175,11 @@ key = "value"
 
 中継は専用の SQLite 台帳と Hermes CLI を使います。同じエージェントへの依頼は一つずつ、異なるエージェントへの依頼は並行して処理します。起動前に開始を記録し、中断した処理は自動で再実行しません。新たに依頼する前に、途中まで実行された操作がないか確認してください。定期ジョブを待つ設定でも、処理を始めた後に別のジョブが始まることは防げません。SIGTERM と SIGINT を受けた後は、待機中の依頼を始めません。台帳のロックを待っていた依頼も `queued` のまま残り、次の起動で処理します。受付とレーン・通知・ワーカーのスレッドを止めてから、プラグインの `stop` を逆順に呼びます。
 
-依頼文は標準入力で渡します。Hermes に渡す環境変数は `HOME`、`LANG` と、ホームを変更した場合の `HERMES_HOME` だけです。台帳には依頼・返信・結果が平文で残ります。`request_id` は SHA-256 のハッシュで保存します。中継は `secrets.env` を、起動時、約2秒ごとの通知処理、`ctx.secret()` の呼び出し、生成処理の `ValueError` の文の確認のときに、プラグインの秘密も含めて全体を読みます。プラグインの秘密は Hermes の環境変数に追加しません。Hermes が会話を保存したり、モデル提供元にデータを送ったりすることもあります。秘密情報の検査には見落としがあります。外部から接続する前に [SECURITY.md](SECURITY.md) をお読みください。
+依頼文は標準入力で渡します。Hermes に渡す環境変数は `HOME`、`LANG` と、ホームを変更した場合の `HERMES_HOME` だけです。台帳には依頼・返信・結果が平文で残ります。`request_id` は SHA-256 のハッシュで保存します。中継は `secrets.env` を、起動時、`ctx.secret()` の呼び出し（通知では送り先の `target()` と `send()` が呼ぶとき）、生成処理の `ValueError` と送り先の `target()` の `ValueError` の文を確かめるときに、プラグインの秘密も含めて全体を読みます。プラグインの秘密は Hermes の環境変数に追加しません。Hermes が会話を保存したり、モデル提供元にデータを送ったりすることもあります。秘密情報の検査には見落としがあります。外部から接続する前に [SECURITY.md](SECURITY.md) をお読みください。
 
 起動時、版0の台帳は自動で移行されます。移行後の台帳は、この変更より前の版で使わないでください。前の版で開くと、同じ `request_id` の再送を新しい依頼として受け付けてしまいます。
 
-通知の記録 `notify.sqlite` も版0から版1へ自動で移行され、既存の通知は設定にあるすべての送り先に割り当てられます。送信済みの記録は送信済みのまま、送信待ちの記録は送信待ちのまま移るため、移行後に送信済みの出来事が二重に送られることはありません。移行後の `notify.sqlite` をこの変更より前の版で使わないでください。前の版は送り先の列を理解できず、通知の送信と重複の防止が正しく動きません。
+通知の記録 `notify.sqlite` は、送り先が設定されているときに限り、版0から版1へ自動で移行されます。送り先が1つも設定されていない状態では移行せず、通知の処理もしません（版0のままです）。送り先を設定して起動した最初のときに移行し、既存の通知は設定にあるすべての送り先に割り当てられます。送信済みの記録は送信済みのまま、送信待ちの記録は送信待ちのまま移るため、移行後に送信済みの出来事が二重に送られることはありません。起動時には、設定にない送り先の `window` と `notices` の行を削除します。同じ名前の送り先を後から戻した場合は新しい送り先として扱われ、起動した時点から始まります。移行後の `notify.sqlite` をこの変更より前の版で使わないでください。前の版は送り先の列を理解できず、通知の送信と重複の防止が正しく動きません。
 
 ## 開発
 

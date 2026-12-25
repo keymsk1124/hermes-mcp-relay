@@ -249,10 +249,11 @@ def main():
             raise ValueError(field)
         extensions = Extensions(cfg, path=path, root=root)
         msg = cfg.msg
-        paused = False
-        for destination in extensions.destinations.values():
+        for name, destination in extensions.destinations.items():
             try:
                 target = destination.target()
+            except KeyboardInterrupt:
+                raise
             except ValueError as error:
                 key = safe_error(
                     str(error),
@@ -261,14 +262,12 @@ def main():
                     fallback="plugins.destinations",
                 )
                 raise ValueError(key) from None
-            except Exception:  # noqa: BLE001
+            except BaseException:  # noqa: BLE001
                 raise ValueError("plugins.destinations") from None
             if target is not None and not isinstance(target, str):
                 raise ValueError("plugins.destinations")
             if target is None:
-                paused = True
-        if paused:
-            LOG.warning("%s", msg["paused"])
+                LOG.warning("%s", msg["paused"].format(name=name))
         if args.command == "check":
             for name in cfg.secret_names():
                 if not values.get(name):

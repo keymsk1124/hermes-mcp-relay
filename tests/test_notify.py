@@ -40,9 +40,13 @@ def create(ctx):
     log = Path(ctx.settings["log"])
     mode = ctx.settings.get("mode", "ok")
     result = ctx.settings.get("result", "sent")
+    dest_names = ctx.settings.get("dest_names", [ctx.settings["name"]])
 
     class Dest:
         give_up_after = ctx.settings.get("give_up_after", 3600)
+
+        def __init__(self, name):
+            self.name = name
 
         def target(self):
             if mode == "bad_target":
@@ -54,16 +58,15 @@ def create(ctx):
                 raise RuntimeError("https://secret.invalid/token=supersecret")
             with log.open("a") as f:
                 f.write(
-                    f"{ctx.settings['name']} {notice.id} {notice.event} {notice.once}\\n"
+                    f"{self.name} {notice.id} {notice.event} {notice.once}\\n"
                 )
             if mode == "busy":
                 return "busy"
             return result
 
-    count = ctx.settings.get("count", 1)
     return Plugin(
         name=ctx.settings["name"],
-        destinations=[Dest() for _ in range(count)],
+        destinations=[Dest(name) for name in dest_names],
     )
 """
 
@@ -84,10 +87,15 @@ allow = ["default"]
     return path, env
 
 
-def set_env(env, api_key, url, key, stamp):
-    env.write_text(f"API_KEY={api_key}\nNOTIFY_URL={url}\nNOTIFY_KEY={key}\n")
+def set_values(env, api_key, values, stamp):
+    lines = [f"API_KEY={api_key}", *(f"{k}={v}" for k, v in values.items())]
+    env.write_text("\n".join(lines) + "\n")
     env.chmod(0o600)
     os.utime(env, (stamp, stamp))
+
+
+def set_env(env, api_key, url, key, stamp):
+    set_values(env, api_key, {"NOTIFY_URL": url, "NOTIFY_KEY": key}, stamp)
 
 
 def write_webhook_plugins():
@@ -95,6 +103,38 @@ def write_webhook_plugins():
 [[plugins]]
 use = "hermes_mcp_relay.destinations:webhook"
 secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+"""
+
+
+def write_webhook(
+    name="webhook",
+    url_secret="NOTIFY_URL",
+    key_secret="NOTIFY_KEY",
+):
+    return f"""
+[[plugins]]
+use = "hermes_mcp_relay.destinations:webhook"
+secrets = [{json.dumps(url_secret)}, {json.dumps(key_secret)}]
+[plugins.settings]
+name = {json.dumps(name)}
+url_secret = {json.dumps(url_secret)}
+key_secret = {json.dumps(key_secret)}
+"""
+
+
+def write_apps_script(
+    name="apps_script",
+    url_secret="NOTIFY_URL",
+    key_secret="NOTIFY_KEY",
+):
+    return f"""
+[[plugins]]
+use = "hermes_mcp_relay.destinations:apps_script"
+secrets = [{json.dumps(url_secret)}, {json.dumps(key_secret)}]
+[plugins.settings]
+name = {json.dumps(name)}
+url_secret = {json.dumps(url_secret)}
+key_secret = {json.dumps(key_secret)}
 """
 
 
@@ -125,7 +165,7 @@ def record(ledger, task, turn, event, when):
         )
 
 
-def old_store(ledger, notices=(), window=None):
+def old_store(ledger, notices=(), window=None, windows=None):
     path = ledger.root / "notify.sqlite"
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("create table window(start real not null, enabled integer not null)")
@@ -135,8 +175,10 @@ def old_store(ledger, notices=(), window=None):
                occurred real not null, result text not null, attempts integer default 0,
                first_try real, due real not null)"""
         )
-        if window is not None:
-            db.execute("insert into window values(?,?)", window)
+        for row in (
+            windows if windows is not None else ([window] if window is not None else [])
+        ):
+            db.execute("insert into window values(?,?)", row)
         for row in notices:
             db.execute(
                 """insert into notices(
@@ -333,6 +375,234 @@ def test_key_rotation_without_restart(isolated, monkeypatch):
     ]
 
 
+def test_webhook_and_apps_script_with_separate_secrets(isolated, monkeypatch):
+    path, env = setup_config(
+        isolated,
+        write_webhook("ops_webhook", "WEBHOOK_URL", "WEBHOOK_KEY")
+        + "\n"
+        + write_apps_script("ops_apps_script", "APPS_URL", "APPS_KEY"),
+    )
+    api = config.credentials(env)[0]["API_KEY"]
+    now = int(time.time()) + 100
+    set_values(
+        env,
+        api,
+        {
+            "WEBHOOK_URL": LOCAL_URL,
+            "WEBHOOK_KEY": KEY,
+            "APPS_URL": URL,
+            "APPS_KEY": "value",
+        },
+        now,
+    )
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    assert list(extensions.destinations) == ["ops_webhook", "ops_apps_script"]
+    assert extensions.destinations["ops_webhook"].target() == LOCAL_URL
+    assert extensions.destinations["ops_apps_script"].target() == URL
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    calls = []
+    monkeypatch.setattr(
+        destinations,
+        "send_webhook",
+        lambda url, key, identifier, event, once: (
+            calls.append(("webhook", url, key, identifier, event)) or "sent"
+        ),
+    )
+    monkeypatch.setattr(
+        destinations,
+        "send_apps_script",
+        lambda url, key, identifier, event, once: (
+            calls.append(("apps", url, key, identifier, event)) or "sent"
+        ),
+    )
+    worker.tick(now)
+    record(ledger, TASK, 0, "done", now + 1)
+    worker.tick(now + 1)
+    assert sorted(calls) == sorted(
+        [
+            ("webhook", LOCAL_URL, KEY, TASK, "done"),
+            ("apps", URL, "value", TASK, "done"),
+        ]
+    )
+    with closing(sqlite3.connect(worker.store)) as db:
+        rows = dict(db.execute("select destination,result from notices").fetchall())
+    assert rows == {"ops_webhook": "sent", "ops_apps_script": "sent"}
+
+
+def test_check_webhook_and_apps_script_with_separate_secrets(
+    isolated, monkeypatch, capsys
+):
+    path, env = setup_config(
+        isolated,
+        write_webhook("ops_webhook", "WEBHOOK_URL", "WEBHOOK_KEY")
+        + "\n"
+        + write_apps_script("ops_apps_script", "APPS_URL", "APPS_KEY"),
+    )
+    api = config.credentials(env)[0]["API_KEY"]
+    set_values(
+        env,
+        api,
+        {
+            "WEBHOOK_URL": LOCAL_URL,
+            "WEBHOOK_KEY": KEY,
+            "APPS_URL": URL,
+            "APPS_KEY": "value",
+        },
+        int(time.time()) + 100,
+    )
+    monkeypatch.setattr(sys, "argv", ["relay", "--config", str(path), "check"])
+    cli.main()
+    output = capsys.readouterr()
+    text = output.out + output.err
+    assert "Configuration checked." in text
+    assert LOCAL_URL not in text and URL not in text and KEY not in text
+
+
+def test_two_webhooks_with_different_names_and_secrets(isolated, monkeypatch):
+    second_url = "http://127.0.0.1:10/events"
+    path, env = setup_config(
+        isolated,
+        write_webhook("ops_one", "ONE_URL", "ONE_KEY")
+        + "\n"
+        + write_webhook("ops_two", "TWO_URL", "TWO_KEY"),
+    )
+    api = config.credentials(env)[0]["API_KEY"]
+    now = int(time.time()) + 100
+    set_values(
+        env,
+        api,
+        {
+            "ONE_URL": LOCAL_URL,
+            "ONE_KEY": KEY,
+            "TWO_URL": second_url,
+            "TWO_KEY": NEW_KEY,
+        },
+        now,
+    )
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    assert list(extensions.destinations) == ["ops_one", "ops_two"]
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    calls = []
+    monkeypatch.setattr(
+        destinations,
+        "send_webhook",
+        lambda url, key, identifier, event, once: (
+            calls.append((url, key, identifier)) or "sent"
+        ),
+    )
+    worker.tick(now)
+    record(ledger, TASK, 0, "done", now + 1)
+    worker.tick(now + 1)
+    assert sorted(calls) == sorted(
+        [
+            (LOCAL_URL, KEY, TASK),
+            (second_url, NEW_KEY, TASK),
+        ]
+    )
+
+
+def test_builtin_destination_rejects_unknown_settings(isolated):
+    path, _ = setup_config(
+        isolated,
+        """
+[[plugins]]
+use = "hermes_mcp_relay.destinations:webhook"
+secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+[plugins.settings]
+unknown = "value"
+""",
+    )
+    with pytest.raises(ValueError, match="plugins.settings"):
+        Extensions(config.load(path), path=path, root=isolated / "state")
+
+
+def test_builtin_destination_errors_use_configured_secret_names(isolated):
+    path, env = setup_config(
+        isolated, write_webhook("ops_webhook", "WEBHOOK_URL", "WEBHOOK_KEY")
+    )
+    api = config.credentials(env)[0]["API_KEY"]
+    now = int(time.time()) + 100
+    set_values(
+        env,
+        api,
+        {
+            "WEBHOOK_URL": "http://secret-host.invalid/private",
+            "WEBHOOK_KEY": KEY,
+        },
+        now,
+    )
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    with pytest.raises(ValueError, match="^WEBHOOK_URL$"):
+        extensions.destinations["ops_webhook"].target()
+    set_values(
+        env,
+        api,
+        {"WEBHOOK_URL": LOCAL_URL, "WEBHOOK_KEY": "invalid"},
+        now,
+    )
+    with pytest.raises(ValueError, match="^WEBHOOK_KEY$"):
+        extensions.destinations["ops_webhook"].target()
+
+
+@pytest.mark.parametrize("use", ["webhook", "apps_script"])
+def test_empty_url_still_checks_key_declaration(isolated, use):
+    path, _ = setup_config(
+        isolated,
+        f"""
+[[plugins]]
+use = "hermes_mcp_relay.destinations:{use}"
+secrets = ["NOTIFY_URL"]
+""",
+    )
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    with pytest.raises(ValueError, match="plugins.secrets"):
+        extensions.destinations[use].target()
+
+
+@pytest.mark.parametrize("use", ["webhook", "apps_script"])
+def test_check_empty_url_rejects_undeclared_key(isolated, monkeypatch, use):
+    path, _ = setup_config(
+        isolated,
+        f"""
+[[plugins]]
+use = "hermes_mcp_relay.destinations:{use}"
+secrets = ["NOTIFY_URL"]
+""",
+    )
+    monkeypatch.setattr(sys, "argv", ["relay", "--config", str(path), "check"])
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    assert "plugins.secrets" in str(caught.value)
+
+
+@pytest.mark.parametrize("use", ["webhook", "apps_script"])
+def test_empty_url_skips_key_format_validation(isolated, use):
+    path, env = setup_config(
+        isolated,
+        f"""
+[[plugins]]
+use = "hermes_mcp_relay.destinations:{use}"
+secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+""",
+    )
+    api = config.credentials(env)[0]["API_KEY"]
+    set_values(
+        env,
+        api,
+        {"NOTIFY_URL": "", "NOTIFY_KEY": "not-a-key"},
+        int(time.time()) + 100,
+    )
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    assert extensions.destinations[use].target() is None
+
+
 @pytest.mark.parametrize("failure", ["raise", "bad_target"])
 def test_one_destination_failure_does_not_affect_other(
     isolated, monkeypatch, caplog, failure
@@ -430,6 +700,45 @@ def test_give_up_is_per_destination(isolated, monkeypatch):
     assert tries == {"alpha": 2, "beta": 2}
 
 
+def test_slow_send_uses_completion_time_for_backoff(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    path, _ = setup_config(isolated, write_fake_plugin(mod, log, "alpha"))
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    now = int(time.time()) + 100
+    worker.tick(now)
+    record(ledger, TASK, 0, "done", now + 1)
+    clock = [now + 1]
+    calls = []
+    original_target = worker.destinations["alpha"].target
+
+    def target():
+        return original_target()
+
+    def send(notice):
+        calls.append(notice.id)
+        clock[0] = now + 20
+        return "busy"
+
+    worker.destinations["alpha"].target = target
+    worker.destinations["alpha"].send = send
+    monkeypatch.setattr(notify.time, "time", lambda: clock[0])
+    worker.tick(now + 1)
+    assert calls == [TASK]
+    with closing(sqlite3.connect(worker.store)) as db:
+        due = db.execute("select due from notices where item=?", (TASK,)).fetchone()[0]
+    assert due == now + 50
+    clock[0] = now + 31
+    worker.tick(now + 31)
+    assert calls == [TASK]
+    clock[0] = now + 51
+    worker.tick(now + 51)
+    assert calls == [TASK, TASK]
+
+
 def test_target_none_pauses_only_that_destination(isolated, monkeypatch):
     mod = module(isolated, monkeypatch, FAKE)
     log = isolated / "sent.log"
@@ -445,36 +754,112 @@ def test_target_none_pauses_only_that_destination(isolated, monkeypatch):
     worker = notify.Notifier(cfg, path, ledger, extensions)
     now = int(time.time()) + 100
     worker.tick(now)
+    paused = [True]
+    worker.destinations["beta"].target = lambda: None if paused[0] else "local"
     record(ledger, TASK, 0, "done", now + 1)
-    worker.destinations["beta"].target = lambda: None
     worker.tick(now + 1)
+    record(ledger, TASK, 1, "done", now + 2)
+    worker.tick(now + 2)
     lines = log.read_text().splitlines()
-    assert len(lines) == 1 and lines[0].startswith("alpha ")
+    assert len(lines) == 2 and all(line.startswith("alpha ") for line in lines)
     with closing(sqlite3.connect(worker.store)) as db:
         windows = dict(db.execute("select destination,enabled from window").fetchall())
     assert windows == {"alpha": 1, "beta": 0}
+    paused[0] = False
+    worker.tick(now + 30)
+    assert not [
+        line for line in log.read_text().splitlines() if line.startswith("beta ")
+    ]
+    record(ledger, TASK, 2, "done", now + 31)
+    worker.tick(now + 31)
+    beta_lines = [
+        line for line in log.read_text().splitlines() if line.startswith("beta ")
+    ]
+    assert len(beta_lines) == 1 and " done " in beta_lines[0]
 
 
-@pytest.mark.parametrize("count", [2])
-def test_duplicate_destination_name_rejected(isolated, monkeypatch, count):
+def test_resume_skips_paused_events_without_secrets_change(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    path, _ = setup_config(isolated, write_fake_plugin(mod, log, "alpha"))
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    now = int(time.time()) + 100
+    worker.tick(now)
+    active = [False]
+    original = worker.destinations["alpha"].target
+    worker.destinations["alpha"].target = lambda: original() if active[0] else None
+    worker.tick(now + 10)
+    record(ledger, TASK, 0, "done", now + 20)
+    worker.tick(now + 20)
+    worker.tick(now + 30)
+    active[0] = True
+    worker.tick(now + 40)
+    assert not log.exists()
+    record(ledger, TASK, 1, "done", now + 41)
+    worker.tick(now + 41)
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1 and " done " in lines[0]
+
+
+def test_one_plugin_can_expose_multiple_destinations(isolated, monkeypatch):
     mod = module(isolated, monkeypatch, FAKE)
     log = isolated / "sent.log"
     path, _ = setup_config(
-        isolated, write_fake_plugin(mod, log, "sample_a", count=count)
+        isolated,
+        write_fake_plugin(mod, log, "sample_multi", dest_names=["alpha", "beta"]),
+    )
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    assert list(extensions.destinations) == ["alpha", "beta"]
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    now = int(time.time()) + 100
+    worker.tick(now)
+    record(ledger, TASK, 0, "done", now + 1)
+    worker.tick(now + 1)
+    assert sorted(log.read_text().splitlines()) == [
+        f"alpha {TASK} done {notify.once_for(('task', TASK, 0))}",
+        f"beta {TASK} done {notify.once_for(('task', TASK, 0))}",
+    ]
+    with closing(sqlite3.connect(worker.store)) as db:
+        rows = dict(db.execute("select destination,result from notices").fetchall())
+    assert rows == {"alpha": "sent", "beta": "sent"}
+
+
+def test_duplicate_destination_name_rejected(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    path, _ = setup_config(
+        isolated,
+        write_fake_plugin(mod, log, "sample_a", dest_names=["dup", "dup"]),
     )
     with pytest.raises(ValueError, match="plugins.destinations"):
         Extensions(config.load(path), path=path, root=isolated / "state")
 
 
-def test_duplicate_destination_plugin_name_rejected(isolated, monkeypatch):
+def test_duplicate_destination_name_across_plugins_rejected(isolated, monkeypatch):
     mod = module(isolated, monkeypatch, FAKE)
     log = isolated / "sent.log"
     plugins = (
-        write_fake_plugin(mod, log, "sample_a")
+        write_fake_plugin(mod, log, "sample_a", dest_names=["dup"])
         + "\n"
-        + write_fake_plugin(mod, log, "sample_a")
+        + write_fake_plugin(mod, log, "sample_b", dest_names=["dup"])
     )
     path, _ = setup_config(isolated, plugins)
+    with pytest.raises(ValueError, match="plugins.destinations"):
+        Extensions(config.load(path), path=path, root=isolated / "state")
+
+
+def test_invalid_destination_name_rejected(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    path, _ = setup_config(
+        isolated,
+        write_fake_plugin(mod, log, "sample_a", dest_names=["Bad-Name"]),
+    )
     with pytest.raises(ValueError, match="plugins.destinations"):
         Extensions(config.load(path), path=path, root=isolated / "state")
 
@@ -551,7 +936,7 @@ def test_migrated_notices_do_not_resend_sent(isolated, monkeypatch):
 
 
 def test_migration_failure_rolls_back(isolated):
-    path, _ = setup_config(isolated, "")
+    path, _ = setup_config(isolated, write_webhook_plugins())
     cfg = config.load(path)
     extensions = Extensions(cfg, path=path, root=isolated / "state")
     ledger = Ledger(isolated)
@@ -625,8 +1010,103 @@ def test_migration_runs_once_with_concurrent_openers(isolated, monkeypatch):
     assert rows == [("alpha", once), ("beta", once)]
 
 
-def test_rejects_newer_notify_store_version(isolated):
+def test_migration_uses_first_old_window_row(isolated):
+    path, _ = setup_config(isolated, write_webhook_plugins())
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    now = int(time.time())
+    old_store(
+        ledger,
+        windows=[(now - 100, 1), (now - 200, 0)],
+    )
+    notify.Notifier(cfg, path, ledger, extensions)
+    with closing(sqlite3.connect(ledger.root / "notify.sqlite")) as db:
+        assert db.execute("pragma user_version").fetchone()[0] == 1
+        rows = db.execute("select destination,start,enabled from window").fetchall()
+    assert rows == [("webhook", now - 100, 1)]
+
+
+def test_no_destinations_leaves_store_untouched_until_configured(isolated):
     path, _ = setup_config(isolated, "")
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    now = int(time.time())
+    once = notify.once_for(("task", TASK, 0))
+    old_store(
+        ledger,
+        notices=[(once, TASK, "done", now, "sent", 1, now, now)],
+        window=(now - 100, 1),
+    )
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    assert worker.destinations == {}
+    worker.tick(now)
+    with closing(sqlite3.connect(ledger.root / "notify.sqlite")) as db:
+        assert db.execute("pragma user_version").fetchone()[0] == 0
+        columns = {row[1] for row in db.execute("pragma table_info(notices)")}
+        assert "destination" not in columns
+        assert db.execute("select count(*) from notices").fetchone()[0] == 1
+    path.write_text(
+        f"""
+[agents]
+allow = ["default"]
+
+{write_webhook_plugins()}
+"""
+    )
+    configured = Extensions(config.load(path), path=path, root=isolated / "state")
+    notify.Notifier(config.load(path), path, ledger, configured)
+    with closing(sqlite3.connect(ledger.root / "notify.sqlite")) as db:
+        assert db.execute("pragma user_version").fetchone()[0] == 1
+        rows = db.execute("select destination,once_key,result from notices").fetchall()
+    assert rows == [("webhook", once, "sent")]
+
+
+def test_stale_destination_rows_removed_and_return_starts_fresh(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    plugins = (
+        write_fake_plugin(mod, log, "alpha")
+        + "\n"
+        + write_fake_plugin(mod, log, "beta")
+    )
+    path, _ = setup_config(isolated, plugins)
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    now = int(time.time()) + 100
+    worker.tick(now)
+    record(ledger, TASK, 0, "done", now + 1)
+    worker.tick(now + 1)
+    alpha_only = notify.Notifier(
+        cfg, path, ledger, {"alpha": worker.destinations["alpha"]}
+    )
+    with closing(sqlite3.connect(worker.store)) as db:
+        assert db.execute("select destination from window").fetchall() == [("alpha",)]
+        assert db.execute("select destination from notices").fetchall() == [("alpha",)]
+    record(ledger, TASK, 1, "done", now + 5)
+    alpha_only.tick(now + 5)
+    returned = notify.Notifier(cfg, path, ledger, worker.destinations)
+    returned.tick(now + 10)
+    beta_before = [
+        line for line in log.read_text().splitlines() if line.startswith("beta ")
+    ]
+    assert len(beta_before) == 1 and " done " in beta_before[0]
+    assert notify.once_for(("task", TASK, 1)) not in beta_before[0]
+    record(ledger, TASK, 2, "done", now + 11)
+    returned.tick(now + 11)
+    beta_after = [
+        line for line in log.read_text().splitlines() if line.startswith("beta ")
+    ]
+    assert len(beta_after) == 2
+    assert notify.once_for(("task", TASK, 2)) in beta_after[1]
+    assert notify.once_for(("task", TASK, 1)) not in beta_after[1]
+
+
+def test_rejects_newer_notify_store_version(isolated):
+    path, _ = setup_config(isolated, write_webhook_plugins())
     cfg = config.load(path)
     extensions = Extensions(cfg, path=path, root=isolated / "state")
     ledger = Ledger(isolated)
@@ -875,6 +1355,7 @@ def test_check_custom_destination_hides_declared_secret(isolated, monkeypatch, c
 
         def create(ctx):
             class Dest:
+                name = "sample_bad_target"
                 give_up_after = 60
 
                 def target(self):
@@ -924,6 +1405,94 @@ def test_invalid_target_logs_no_secret(isolated, monkeypatch, caplog):
     assert "notify config_invalid alpha" in caplog.text
     assert "supersecret" not in caplog.text
     assert "secret.invalid" not in caplog.text
+
+
+def test_unknown_send_result_is_logged_as_other(isolated, monkeypatch, caplog):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    path, _ = setup_config(
+        isolated,
+        write_fake_plugin(mod, log, "alpha", result="SECRET-RESPONSE-BODY"),
+    )
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    caplog.set_level("INFO", logger=notify.__name__)
+    now = int(time.time()) + 100
+    worker.tick(now)
+    record(ledger, TASK, 0, "done", now + 1)
+    worker.tick(now + 1)
+    assert "SECRET-RESPONSE-BODY" not in caplog.text
+    assert f"notify alpha {TASK} done other" in caplog.text
+    with closing(sqlite3.connect(worker.store)) as db:
+        result = db.execute(
+            "select result from notices where destination='alpha'"
+        ).fetchone()[0]
+    assert result == "other"
+
+
+def test_check_destination_systemexit_is_config_error(isolated, monkeypatch, capsys):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            class Dest:
+                name = "sample_exit"
+                give_up_after = 60
+
+                def target(self):
+                    raise SystemExit("private target detail")
+
+                def send(self, notice):
+                    return "sent"
+
+            return Plugin(name="sample_exit", destinations=[Dest()])
+        """,
+    )
+    path, _ = setup_config(
+        isolated,
+        f"""
+[[plugins]]
+use = "{mod}:create"
+""",
+    )
+    monkeypatch.setattr(sys, "argv", ["relay", "--config", str(path), "check"])
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    output = capsys.readouterr()
+    text = str(caught.value) + output.out + output.err
+    assert "plugins.destinations" in text
+    assert "private target detail" not in text
+
+
+def test_paused_warning_names_destination(isolated, monkeypatch, capsys):
+    path, env = setup_config(
+        isolated,
+        """
+[[plugins]]
+use = "hermes_mcp_relay.destinations:webhook"
+secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+[plugins.settings]
+name = "ops_webhook"
+""",
+    )
+    api = config.credentials(env)[0]["API_KEY"]
+    set_values(
+        env,
+        api,
+        {"NOTIFY_URL": "", "NOTIFY_KEY": KEY},
+        int(time.time()) + 100,
+    )
+    monkeypatch.setattr(sys, "argv", ["relay", "--config", str(path), "check"])
+    cli.main()
+    output = capsys.readouterr()
+    text = output.out + output.err
+    assert "ops_webhook" in text and "paused" in text
+    assert "NOTIFY_URL is empty" not in text
 
 
 def archive(body):

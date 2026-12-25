@@ -1883,11 +1883,11 @@ file = {json.dumps(str(log))}
             assert process.returncode == 0
         text = log.read_text()
         assert "Listening at" in text
-        assert "NOTIFY_URL is empty" in text
+        assert "Destination webhook is paused" in text
         assert "agents.allow is empty" in text
         output = (isolated / "output").read_text()
         assert "Listening at" in output
-        assert "NOTIFY_URL is empty" in output
+        assert "Destination webhook is paused" in output
         assert "agents.allow is empty" in output
 
     asyncio.run(scenario())

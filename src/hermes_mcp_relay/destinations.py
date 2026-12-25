@@ -84,19 +84,19 @@ def send_apps_script(url, key, identifier, event, once):
     return "network"
 
 
-def secret(key):
+def secret(key, error="NOTIFY_KEY"):
     if not key.startswith("whsec_"):
-        raise ValueError("NOTIFY_KEY")
+        raise ValueError(error)
     try:
         raw = base64.b64decode(key[6:], validate=True)
     except ValueError:
-        raise ValueError("NOTIFY_KEY") from None
+        raise ValueError(error) from None
     if not 24 <= len(raw) <= 64:
-        raise ValueError("NOTIFY_KEY")
+        raise ValueError(error)
     return raw
 
 
-def endpoint(url):
+def endpoint(url, error="NOTIFY_URL"):
     try:
         u = urlsplit(url)
         if (
@@ -118,7 +118,7 @@ def endpoint(url):
             raise ValueError()
         return u
     except ValueError:
-        raise ValueError("NOTIFY_URL") from None
+        raise ValueError(error) from None
 
 
 def send_webhook(url, key, identifier, event, once):
@@ -157,22 +157,26 @@ def send_webhook(url, key, identifier, event, once):
 class _AppsScript:
     give_up_after = 5 * 3600
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, name, url_secret, key_secret):
         self._ctx = ctx
+        self.name = name
+        self._url_secret = url_secret
+        self._key_secret = key_secret
 
     def target(self):
-        url = self._ctx.secret("NOTIFY_URL")
+        url = self._ctx.secret(self._url_secret)
+        key = self._ctx.secret(self._key_secret)
         if not url:
             return None
         if not URL.fullmatch(url):
-            raise ValueError("NOTIFY_URL")
-        if not self._ctx.secret("NOTIFY_KEY"):
-            raise ValueError("NOTIFY_KEY")
+            raise ValueError(self._url_secret)
+        if not key:
+            raise ValueError(self._key_secret)
         return url
 
     def send(self, notice):
-        url = self._ctx.secret("NOTIFY_URL")
-        key = self._ctx.secret("NOTIFY_KEY")
+        url = self._ctx.secret(self._url_secret)
+        key = self._ctx.secret(self._key_secret)
         if not url:
             return "paused"
         return send_apps_script(url, key, notice.id, notice.event, notice.once)
@@ -181,20 +185,24 @@ class _AppsScript:
 class _Webhook:
     give_up_after = 24 * 3600
 
-    def __init__(self, ctx):
+    def __init__(self, ctx, name, url_secret, key_secret):
         self._ctx = ctx
+        self.name = name
+        self._url_secret = url_secret
+        self._key_secret = key_secret
 
     def target(self):
-        url = self._ctx.secret("NOTIFY_URL")
+        url = self._ctx.secret(self._url_secret)
+        key = self._ctx.secret(self._key_secret)
         if not url:
             return None
-        endpoint(url)
-        secret(self._ctx.secret("NOTIFY_KEY"))
+        endpoint(url, self._url_secret)
+        secret(key, self._key_secret)
         return url
 
     def send(self, notice):
-        url = self._ctx.secret("NOTIFY_URL")
-        key = self._ctx.secret("NOTIFY_KEY")
+        url = self._ctx.secret(self._url_secret)
+        key = self._ctx.secret(self._key_secret)
         if not url:
             return "paused"
         try:
@@ -203,9 +211,33 @@ class _Webhook:
             return "format"
 
 
+SETTINGS = {"name", "url_secret", "key_secret"}
+
+
+def _settings(ctx, default_name):
+    if set(ctx.settings) - SETTINGS:
+        raise ValueError("plugins.settings")
+    name = ctx.settings.get("name", default_name)
+    url_secret = ctx.settings.get("url_secret", "NOTIFY_URL")
+    key_secret = ctx.settings.get("key_secret", "NOTIFY_KEY")
+    if not all(
+        isinstance(value, str) and value for value in (name, url_secret, key_secret)
+    ):
+        raise ValueError("plugins.settings")
+    return name, url_secret, key_secret
+
+
 def apps_script(ctx):
-    return Plugin(name="apps_script", destinations=[_AppsScript(ctx)])
+    name, url_secret, key_secret = _settings(ctx, "apps_script")
+    return Plugin(
+        name=name,
+        destinations=[_AppsScript(ctx, name, url_secret, key_secret)],
+    )
 
 
 def webhook(ctx):
-    return Plugin(name="webhook", destinations=[_Webhook(ctx)])
+    name, url_secret, key_secret = _settings(ctx, "webhook")
+    return Plugin(
+        name=name,
+        destinations=[_Webhook(ctx, name, url_secret, key_secret)],
+    )
