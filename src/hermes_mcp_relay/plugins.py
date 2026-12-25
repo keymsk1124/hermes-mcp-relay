@@ -1,14 +1,16 @@
 import inspect
 import logging
 import math
-import os
 import re
 import sqlite3
+import threading
+import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
+from string import Formatter
 from types import MappingProxyType
 from typing import Protocol
 
@@ -17,6 +19,9 @@ from .messages import CATALOG, Refuse
 
 LOG = logging.getLogger(__name__)
 PLUGIN_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+PLUGIN_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+PLUGIN_TIMEOUT = 3.0
+PRELOAD_KEYS = frozenset({"init", "rotate-key", "paused", "disabled", "config"})
 SECRET = re.compile(
     r"(?:bearer\s+\S+|(?:api[_ -]?key|access[_ -]?token|token|password|パスワード|トークン)\s*[:=：]\s*\S+|-----begin [a-z ]*private key|(?:sk-|gh[pousr]_|github_pat_|xox[bpar]-|akia)[a-z0-9_-]{12,}|eyj[\w-]+\.[\w-]+\.[\w-]+|(?<!\d)(?:\d[ -]?){12,18}\d(?!\d))",
 )
@@ -62,10 +67,9 @@ class Plugin:
 
 
 class _Tasks:
-    """Stable Task API reference; bind() installs the running ledger."""
+    """Stable Task API reference; unavailable until bind() installs the ledger."""
 
-    def __init__(self, root):
-        self._root = root
+    def __init__(self):
         self._ledger = None
 
     def bind(self, ledger):
@@ -73,14 +77,40 @@ class _Tasks:
 
     def _get(self):
         if self._ledger is None:
-            from .ledger import Ledger
-
-            self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._ledger = Ledger(self._root)
+            raise RuntimeError("plugins.context")
         return self._ledger
 
     def __getattr__(self, name):
         return getattr(self._get(), name)
+
+
+class _Aborted(Exception):
+    pass
+
+
+def _call_bounded(fn, *, timeout=PLUGIN_TIMEOUT, abort=None):
+    box = []
+    done = threading.Event()
+
+    def runner():
+        try:
+            box.append((True, fn()))
+        except BaseException as error:  # noqa: BLE001
+            box.append((False, error))
+        finally:
+            done.set()
+
+    threading.Thread(target=runner, daemon=True).start()
+    deadline = time.monotonic() + timeout
+    while not done.wait(0.02):
+        if abort is not None and abort():
+            raise _Aborted()
+        if time.monotonic() >= deadline:
+            raise TimeoutError()
+    ok, value = box[0]
+    if not ok:
+        raise value
+    return value
 
 
 def check_secrets(cfg, text):
@@ -90,46 +120,30 @@ def check_secrets(cfg, text):
         raise Refuse(cfg.msg["secret"])
 
 
-class _LazyPath(os.PathLike):
-    """Path captured during create; resolves after Plugin.name is known."""
+def _message_fields(text):
+    try:
+        return {
+            field for _, field, _, _ in Formatter().parse(text) if field is not None
+        }
+    except ValueError:
+        raise ValueError("plugins.messages") from None
 
-    def __init__(self, resolve, parts=()):
-        self._resolve = resolve
-        self._parts = parts
 
-    def _path(self):
-        path = self._resolve()
-        for part in self._parts:
-            path = path / part
-        return path
-
-    def __truediv__(self, key):
-        if not isinstance(key, (str, os.PathLike)):
-            return NotImplemented
-        return _LazyPath(self._resolve, (*self._parts, os.fspath(key)))
-
-    def __rtruediv__(self, key):
-        return type(self._resolve())(key) / self._path()
-
-    def __fspath__(self):
-        return os.fspath(self._path())
-
-    def __str__(self):
-        return str(self._path())
-
-    def __repr__(self):
-        return repr(self._path())
-
-    def __eq__(self, other):
-        if isinstance(other, _LazyPath):
-            other = other._path()
-        return self._path() == other
-
-    def __hash__(self):
-        return hash(self._path())
-
-    def __getattr__(self, name):
-        return getattr(self._path(), name)
+def _validate_message(cfg, key, value):
+    if (
+        not isinstance(key, str)
+        or not isinstance(value, str)
+        or key not in CATALOG[cfg.server.language]
+        or key in PRELOAD_KEYS
+    ):
+        raise ValueError("plugins.messages")
+    if key == "marker":
+        if not value or "\n" in value or "\r" in value or value != value.strip():
+            raise ValueError("plugins.messages")
+        return
+    default_fields = _message_fields(CATALOG[cfg.server.language][key])
+    if default_fields and _message_fields(value) != default_fields:
+        raise ValueError("plugins.messages")
 
 
 class Context:
@@ -140,20 +154,27 @@ class Context:
         self.settings = MappingProxyType(dict(entry.settings))
         self._root = Path(root)
         self._data_dir = None
-        self.tasks = tasks
+        self._ready = False
+        self._tasks = tasks
         self.profiles = profiles.Profiles(cfg)
 
     @property
     def data_dir(self):
-        if self._data_dir is not None:
-            return self._data_dir
-        return _LazyPath(lambda: self._data_dir or self._root / "plugins")
+        if not self._ready or self._data_dir is None:
+            raise RuntimeError("plugins.context")
+        return self._data_dir
+
+    @property
+    def tasks(self):
+        if not self._ready:
+            raise RuntimeError("plugins.context")
+        return self._tasks
 
     def secret(self, name):
         if not isinstance(name, str) or name == "API_KEY" or name not in self._declared:
             raise ValueError("plugins.secrets")
         values, _ = config.credentials(
-            self._config_path.with_name("secrets.env"), self._declared
+            self._config_path.with_name("secrets.env"), self._cfg.secret_names()
         )
         return values.get(name, "")
 
@@ -181,12 +202,16 @@ def _signature(fn, *args, key):
 
 def _schema_objects(db):
     return {
-        row[0]: row[1]
-        for row in db.execute(
-            """select name,sql from sqlite_master
-               where type in ('table','index') and name not like 'sqlite_%'"""
-        )
+        (row[0], row[1]): (row[2], row[3])
+        for row in db.execute("select type,name,tbl_name,sql from sqlite_master")
+        if not row[1].startswith("sqlite_")
     }
+
+
+def _no_transaction(action, _arg1, _arg2, _dbname, _source):
+    if action == sqlite3.SQLITE_TRANSACTION:
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
 
 
 class Extensions:
@@ -198,22 +223,23 @@ class Extensions:
         self.contexts: list[Context] = []
         path = path or Path.home() / ".config/hermes-mcp-relay/config.toml"
         root = root or Path.home() / ".local/state/hermes-mcp-relay"
-        tasks = _Tasks(Path(root))
+        self.root = Path(root)
+        self._tasks = _Tasks()
         overrides: dict[str, str] = {}
         names = set()
-        plugins_root = Path(root) / "plugins"
-        if cfg.plugins:
-            Path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
-            plugins_root.mkdir(mode=0o700, exist_ok=True)
-            plugins_root.chmod(0o700)
+        plugins_root = self.root / "plugins"
         for entry in cfg.plugins:
-            context = Context(cfg, path, root, tasks, entry)
+            context = Context(cfg, path, root, self._tasks, entry)
             factory = _factory(entry.use)
             try:
                 plugin = factory(context)
+            except KeyboardInterrupt:
+                raise
             except ValueError as error:
-                raise ValueError(str(error) or "plugins.settings") from None
-            except Exception:  # noqa: BLE001
+                text = str(error)
+                key = text if PLUGIN_KEY.fullmatch(text) else "plugins.settings"
+                raise ValueError(key) from None
+            except BaseException:  # noqa: BLE001
                 raise ValueError("plugins.use") from None
             if not isinstance(plugin, Plugin):
                 raise ValueError("plugins.use")  # noqa: TRY004
@@ -221,21 +247,22 @@ class Extensions:
                 plugin.name
             ):
                 raise ValueError("plugins.name")
-            if plugin.name in names:
+            if any(
+                plugin.name == old
+                or plugin.name.startswith(old + "_")
+                or old.startswith(plugin.name + "_")
+                for old in names
+            ):
                 raise ValueError("plugins.name")
             names.add(plugin.name)
             context._data_dir = plugins_root / plugin.name
-            context._data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            context._data_dir.chmod(0o700)
+            context._ready = True
             self._validate(plugin, cfg)
             if plugin.messages:
                 for key, value in plugin.messages.items():
-                    if (
-                        key not in CATALOG["en"]
-                        or not isinstance(value, str)
-                        or key in overrides
-                    ):
+                    if key in overrides:
                         raise ValueError("plugins.messages")
+                    _validate_message(cfg, key, value)
                     overrides[key] = value
             for check in plugin.checks:
                 _signature(check, "", "", key="plugins.checks")
@@ -251,13 +278,16 @@ class Extensions:
                     )
                 ):
                     raise ValueError("plugins.inboxes.prefix")
-                _signature(inbox.questions, key="plugins.inboxes")
-                _signature(inbox.answer, "", "", key="plugins.inboxes")
+                questions = getattr(inbox, "questions", None)
+                answer = getattr(inbox, "answer", None)
+                if not callable(questions) or not callable(answer):
+                    raise ValueError("plugins.inboxes")  # noqa: TRY004
+                _signature(questions, key="plugins.inboxes")
+                _signature(answer, "", "", key="plugins.inboxes")
                 self.sources[prefix] = inbox
             self.plugins.append(plugin)
             self.contexts.append(context)
         cfg.override_messages(overrides)
-        self._tasks = tasks
         self._started = False
 
     @staticmethod
@@ -268,6 +298,15 @@ class Extensions:
             raise ValueError("plugins.start")
         if not callable(plugin.stop) and plugin.stop is not None:
             raise ValueError("plugins.stop")
+        for value, key in (
+            (plugin.tools, "plugins.tools"),
+            (plugin.checks, "plugins.checks"),
+            (plugin.inboxes, "plugins.inboxes"),
+            (plugin.destinations, "plugins.destinations"),
+            (plugin.workers, "plugins.workers"),
+        ):
+            if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+                raise ValueError(key)  # noqa: TRY004
         if plugin.tools:
             raise ValueError("plugins.tools")
         if plugin.turns is not None:
@@ -287,6 +326,18 @@ class Extensions:
             ):
                 raise ValueError("plugins.workers")
 
+    def prepare(self):
+        if not self.plugins:
+            return
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        plugins_root = self.root / "plugins"
+        plugins_root.mkdir(mode=0o700, exist_ok=True)
+        plugins_root.chmod(0o700)
+        for context in self.contexts:
+            directory = context._data_dir
+            directory.mkdir(mode=0o700, exist_ok=True)
+            directory.chmod(0o700)
+
     def bind(self, ledger):
         self._tasks.bind(ledger)
 
@@ -295,42 +346,65 @@ class Extensions:
             for plugin in self.plugins:
                 if plugin.schema is None:
                     continue
+                prefix = plugin.name + "_"
                 before = _schema_objects(db)
+                db.set_authorizer(_no_transaction)
                 try:
                     plugin.schema(db)
-                except Exception:  # noqa: BLE001
+                except KeyboardInterrupt:
+                    raise
+                except BaseException:  # noqa: BLE001
                     raise ValueError("plugins.schema") from None
+                finally:
+                    db.set_authorizer(None)
                 after = _schema_objects(db)
-                if any(
-                    before.get(name) != after.get(name)
-                    and not name.startswith(plugin.name + "_")
-                    for name in before.keys() | after.keys()
-                ):
-                    raise ValueError("plugins.schema")
+                for key in before.keys() | after.keys():
+                    if before.get(key) == after.get(key):
+                        continue
+                    _kind, name = key
+                    tbl_name = (after.get(key) or before.get(key))[0]
+                    if not name.startswith(prefix) or not tbl_name.startswith(prefix):
+                        raise ValueError("plugins.schema")
 
     def _safe_stop(self, plugin):
         if plugin.stop is None:
             return
         try:
-            plugin.stop()
-        except Exception as error:  # noqa: BLE001
+            _call_bounded(plugin.stop)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as error:  # noqa: BLE001
             LOG.warning("plugin stop failed %s %s", plugin.name, type(error).__name__)
 
-    def start(self):
+    def _stop_plugins(self, plugins):
+        for plugin in reversed(plugins):
+            self._safe_stop(plugin)
+
+    def start(self, stop=None):
         for index, plugin in enumerate(self.plugins):
-            if plugin.start is None:
-                continue
-            try:
-                plugin.start()
-            except Exception:  # noqa: BLE001
-                for prior in reversed(self.plugins[:index]):
-                    self._safe_stop(prior)
-                raise ValueError("plugins.start") from None
+            if stop is not None and stop():
+                self._stop_plugins(self.plugins[:index])
+                return False
+            if plugin.start is not None:
+                try:
+                    _call_bounded(plugin.start, abort=stop)
+                except _Aborted:
+                    self._stop_plugins(self.plugins[:index])
+                    return False
+                except KeyboardInterrupt:
+                    self._stop_plugins(self.plugins[:index])
+                    raise
+                except BaseException:  # noqa: BLE001
+                    self._stop_plugins(self.plugins[:index])
+                    raise ValueError("plugins.start") from None
+            if stop is not None and stop():
+                self._stop_plugins(self.plugins[: index + 1])
+                return False
         self._started = True
+        return True
 
     def stop(self):
-        for plugin in reversed(self.plugins):
-            self._safe_stop(plugin)
+        self._stop_plugins(self.plugins)
         self._started = False
 
     def check(self, agent, text):
@@ -338,7 +412,14 @@ class Extensions:
             raise Refuse(self.cfg.msg["invalid"])
         check_secrets(self.cfg, text)
         for check in self.checks:
-            refusal = check(agent, text)
+            try:
+                refusal = _call_bounded(lambda check=check: check(agent, text))
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                raise
+            except BaseException:  # noqa: BLE001
+                raise ValueError() from None
             if refusal is not None:
                 if not isinstance(refusal, str):
                     raise ValueError()

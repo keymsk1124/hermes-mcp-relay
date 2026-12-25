@@ -2,6 +2,8 @@ import json
 import secrets
 import socket
 import sqlite3
+import subprocess
+import sys
 import textwrap
 import threading
 import time
@@ -10,7 +12,7 @@ from contextlib import closing
 import pytest
 import uvicorn
 
-from hermes_mcp_relay import cli, config, lane, profiles
+from hermes_mcp_relay import cli, config, lane, notify, profiles
 from hermes_mcp_relay.ledger import Ledger
 from hermes_mcp_relay.messages import Refuse
 from hermes_mcp_relay.plugins import Extensions, Worker
@@ -105,6 +107,8 @@ def test_plugin_order_and_lifecycle(isolated, monkeypatch):
     root = isolated / "state"
     extensions = Extensions(cfg, path=path, root=root)
     assert log.read_text().splitlines() == ["create a one", "create b two"]
+    assert not root.exists()
+    extensions.prepare()
     extensions.start()
     extensions.stop()
     assert log.read_text().splitlines() == [
@@ -130,9 +134,8 @@ def test_context_values(isolated, monkeypatch):
         from hermes_mcp_relay.plugins import Plugin
 
         def create(ctx):
-            out = ctx.data_dir / "result.txt"
-
             def start():
+                out = ctx.data_dir / "result.txt"
                 with ctx.tasks.transaction() as db:
                     value = db.execute("select 1").fetchone()[0]
                 try:
@@ -193,6 +196,8 @@ def test_context_values(isolated, monkeypatch):
     root = isolated / "state"
     root.mkdir(mode=0o700)
     extensions = Extensions(cfg, path=path, root=root)
+    assert not (root / "plugins").exists()
+    extensions.prepare()
     ledger = Ledger(root)
     extensions.bind(ledger)
     extensions.start()
@@ -530,6 +535,8 @@ def test_schema_creates_prefixed_objects(isolated, monkeypatch):
         sql = [
           "create table sample_schema_items(id text)",
           "create index sample_schema_items_idx on sample_schema_items(id)",
+          "create view sample_schema_items_view as select id from sample_schema_items",
+          "create trigger sample_schema_items_trigger after insert on sample_schema_items begin select 1; end",
         ]
         """,
     )
@@ -545,7 +552,12 @@ def test_schema_creates_prefixed_objects(isolated, monkeypatch):
                 "select name from sqlite_master where name like 'sample_schema%'"
             )
         }
-    assert names == {"sample_schema_items", "sample_schema_items_idx"}
+    assert names == {
+        "sample_schema_items",
+        "sample_schema_items_idx",
+        "sample_schema_items_view",
+        "sample_schema_items_trigger",
+    }
 
 
 @pytest.mark.parametrize(
@@ -670,6 +682,63 @@ def test_start_failure_stops_started_plugins(isolated, monkeypatch):
     ]
 
 
+def test_start_stop_after_last_plugin_stops_all(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from pathlib import Path
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            log = Path(ctx.settings["log"])
+            label = ctx.settings["label"]
+
+            def start():
+                with log.open("a") as f:
+                    f.write(f"start {label}\\n")
+
+            def stop():
+                with log.open("a") as f:
+                    f.write(f"stop {label}\\n")
+
+            return Plugin(name=ctx.settings["name"], start=start, stop=stop)
+        """,
+    )
+    log = isolated / "stop-after-start.log"
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        name = "sample_one"
+        label = "a"
+        log = {json.dumps(str(log))}
+
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        name = "sample_two"
+        label = "b"
+        log = {json.dumps(str(log))}
+        """,
+    )
+    write_secrets(isolated)
+    extensions = Extensions(config.load(path), path=path, root=isolated / "state")
+
+    def stop():
+        return log.exists() and len(log.read_text().splitlines()) == 2
+
+    assert extensions.start(stop=stop) is False
+    assert log.read_text().splitlines() == [
+        "start a",
+        "start b",
+        "stop b",
+        "stop a",
+    ]
+
+
 def test_stop_failure_is_logged_and_continues(isolated, monkeypatch, caplog):
     mod = module(
         isolated,
@@ -745,8 +814,15 @@ def test_serve_stops_lane_notify_and_workers(isolated, monkeypatch):
                 with log.open("a") as f:
                     f.write("stop\\n")
 
+            def schema(db):
+                log.write_text(
+                    f"schema {ctx.data_dir.is_dir()} "
+                    f"{oct(ctx.data_dir.stat().st_mode & 0o777)}\\n"
+                )
+
             return Plugin(
                 name="sample_background",
+                schema=schema,
                 stop=stop,
                 workers=[
                     Worker(every=0.01, fn=tick),
@@ -794,7 +870,7 @@ def test_serve_stops_lane_notify_and_workers(isolated, monkeypatch):
     monkeypatch.setattr(uvicorn.Server, "run", lambda self, sockets=None: None)
     key = config.credentials(env)[0]["API_KEY"]
     cli.serve(cfg, path, key, extensions, root)
-    assert log.read_text().splitlines() == ["stop"]
+    assert log.read_text().splitlines() == ["schema True 0o700", "stop"]
     assert lane_cycles and notify_ticks
     assert ticks.exists()
     assert ticks2.exists()
@@ -845,3 +921,658 @@ def test_workers_have_own_threads_and_wait_after_finish():
     assert enough.wait(1)
     background.stop()
     assert stamps[1] - stamps[0] >= 0.11
+
+
+def test_each_plugin_reads_only_its_declared_secret(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            return Plugin(name=ctx.settings["name"])
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        secrets = ["ALPHA_TOKEN"]
+        [plugins.settings]
+        name = "sample_alpha_secret"
+
+        [[plugins]]
+        use = "{mod}:create"
+        secrets = ["BETA_TOKEN"]
+        [plugins.settings]
+        name = "sample_beta_secret"
+        """,
+    )
+    write_secrets(isolated, "ALPHA_TOKEN=alpha\nBETA_TOKEN=beta\n")
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    first, second = extensions.contexts
+    assert first.secret("ALPHA_TOKEN") == "alpha"
+    assert second.secret("BETA_TOKEN") == "beta"
+    with pytest.raises(ValueError):
+        first.secret("BETA_TOKEN")
+    with pytest.raises(ValueError):
+        second.secret("ALPHA_TOKEN")
+
+
+@pytest.mark.parametrize("mode", ["data_dir", "str", "path", "tasks"], ids=lambda m: m)
+def test_create_cannot_use_data_dir_or_tasks(isolated, monkeypatch, mode):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from pathlib import Path
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            mode = ctx.settings["mode"]
+            if mode == "data_dir":
+                (ctx.data_dir / "leaked.txt").write_text("x")
+            elif mode == "str":
+                str(ctx.data_dir)
+            elif mode == "path":
+                Path(ctx.data_dir)
+            elif mode == "tasks":
+                ctx.tasks.transaction()
+            return Plugin(name="sample_context_use")
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        mode = "{mode}"
+        """,
+    )
+    write_secrets(isolated)
+    root = isolated / "state"
+    with pytest.raises(ValueError, match="plugins.use"):
+        Extensions(config.load(path), path=path, root=root)
+    assert not root.exists()
+    assert not (root / "plugins/leaked.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("label", "body", "forbidden"),
+    [
+        (
+            "executescript",
+            'db.executescript("create table outside_script(id text)")',
+            {"outside_script"},
+        ),
+        (
+            "executescript-prefixed",
+            'db.executescript("create table sample_escape_ok(id text)")',
+            {"sample_escape_ok"},
+        ),
+        (
+            "commit-alter",
+            (
+                'db.execute("create table sample_escape_new(id text)")\n'
+                "db.commit()\n"
+                'db.execute("alter table tasks add column extra text")'
+            ),
+            {"sample_escape_new"},
+        ),
+        (
+            "alter-core",
+            'db.execute("alter table tasks add column extra text")',
+            set(),
+        ),
+        (
+            "view",
+            'db.execute("create view outside_view as select 1")',
+            {"outside_view"},
+        ),
+        (
+            "trigger",
+            (
+                'db.execute("create trigger sample_escape_trig after insert '
+                'on tasks begin select 1; end")'
+            ),
+            {"sample_escape_trig"},
+        ),
+        (
+            "like-wildcard",
+            'db.execute("create table sqliteXhidden(id text)")',
+            {"sqliteXhidden"},
+        ),
+        (
+            "unique-index",
+            'db.execute("create unique index sample_escape_idx on tasks(id)")',
+            {"sample_escape_idx"},
+        ),
+    ],
+)
+def test_schema_escape_rejected(isolated, monkeypatch, label, body, forbidden):
+    mod = module(
+        isolated,
+        monkeypatch,
+        f"""
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            def schema(db):
+{textwrap.indent(body, "                ")}
+            return Plugin(name="sample_escape", schema=schema)
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    root = isolated / "state"
+    root.mkdir(mode=0o700)
+    extensions = Extensions(config.load(path), path=path, root=root)
+    with pytest.raises(ValueError, match="plugins.schema"):
+        extensions.apply_schema(Ledger(root))
+    with closing(sqlite3.connect(root / "ledger.sqlite")) as db:
+        names = {row[0] for row in db.execute("select name from sqlite_master")}
+        columns = {row[1] for row in db.execute("pragma table_info(tasks)")}
+    assert not forbidden & names
+    assert "extra" not in columns
+
+
+def test_schema_escape_rejected_on_second_start(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            def schema(db):
+                db.executescript(
+                    "create table if not exists other(id text)"
+                )
+            return Plugin(name="sample_retry", schema=schema)
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    root = isolated / "state"
+    root.mkdir(mode=0o700)
+    for _ in range(2):
+        extensions = Extensions(config.load(path), path=path, root=root)
+        with pytest.raises(ValueError, match="plugins.schema"):
+            extensions.apply_schema(Ledger(root))
+        with closing(sqlite3.connect(root / "ledger.sqlite")) as db:
+            names = {row[0] for row in db.execute("select name from sqlite_master")}
+        assert "other" not in names
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            int(ctx.secret("SAMPLE_TOKEN"))
+            return Plugin(name="sample_leak")
+        """,
+        """
+        from hermes_mcp_relay.config import Config
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            Config.model_validate(
+                {"server": {"port": ctx.secret("SAMPLE_TOKEN")}}
+            )
+            return Plugin(name="sample_leak")
+        """,
+    ],
+    ids=["int", "pydantic"],
+)
+def test_create_error_does_not_expose_secret(isolated, monkeypatch, source):
+    mod = module(isolated, monkeypatch, source)
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        secrets = ["SAMPLE_TOKEN"]
+        """,
+    )
+    secret = "secret-value-for-create-error"
+    write_secrets(isolated, f"SAMPLE_TOKEN={secret}\n")
+    with pytest.raises(ValueError) as error:
+        Extensions(config.load(path), path=path, root=isolated / "state")
+    assert str(error.value) == "plugins.settings"
+    assert secret not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("unknown_key", "x"),
+        ("excluded", "Only {agent}"),
+        ("excluded", "{key} {agent} {extra}"),
+        ("excluded", "{key}"),
+        ("marker", ""),
+        ("marker", " [[CUSTOM]]"),
+        ("marker", "[[CUSTOM]] "),
+        ("marker", "a\nb"),
+        ("init", "x"),
+        ("rotate-key", "x"),
+        ("paused", "x"),
+        ("disabled", "x"),
+        ("config", "x"),
+    ],
+)
+def test_invalid_message_override(isolated, monkeypatch, key, value):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            return Plugin(
+                name="sample_message",
+                messages={ctx.settings["key"]: ctx.settings["value"]},
+            )
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        key = {json.dumps(key)}
+        value = {json.dumps(value)}
+        """,
+    )
+    write_secrets(isolated)
+    with pytest.raises(ValueError, match="plugins.messages"):
+        Extensions(config.load(path), path=path, root=isolated / "state")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("secret", "Literal {braces} and }"),
+        ("excluded", "{agent} is outside {key}"),
+        ("marker", "[[CUSTOM]]"),
+        ("ok", "Checked normally."),
+    ],
+)
+def test_valid_message_override(isolated, monkeypatch, key, value):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            return Plugin(
+                name="sample_message",
+                messages={ctx.settings["key"]: ctx.settings["value"]},
+            )
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        key = {json.dumps(key)}
+        value = {json.dumps(value)}
+        """,
+    )
+    write_secrets(isolated)
+    cfg = config.load(path)
+    Extensions(cfg, path=path, root=isolated / "state")
+    assert cfg.msg[key] == value
+
+
+def test_start_systemexit_is_config_error_and_stops_prior(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from pathlib import Path
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            log = Path(ctx.settings["log"])
+            label = ctx.settings["label"]
+
+            def start():
+                with log.open("a") as f:
+                    f.write(f"start {label}\\n")
+                if ctx.settings.get("fail"):
+                    raise SystemExit("private start detail")
+
+            def stop():
+                with log.open("a") as f:
+                    f.write(f"stop {label}\\n")
+
+            return Plugin(name=ctx.settings["name"], start=start, stop=stop)
+        """,
+    )
+    log = isolated / "sysstart.log"
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        name = "sample_one"
+        label = "a"
+        log = {json.dumps(str(log))}
+
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        name = "sample_two"
+        label = "b"
+        fail = true
+        log = {json.dumps(str(log))}
+        """,
+    )
+    write_secrets(isolated)
+    extensions = Extensions(config.load(path), path=path, root=isolated / "state")
+    with pytest.raises(ValueError, match="plugins.start") as error:
+        extensions.start()
+    assert "private start detail" not in str(error.value)
+    assert log.read_text().splitlines() == ["start a", "start b", "stop a"]
+
+
+def test_stop_systemexit_continues(isolated, monkeypatch, caplog):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from pathlib import Path
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            log = Path(ctx.settings["log"])
+            label = ctx.settings["label"]
+
+            def stop():
+                with log.open("a") as f:
+                    f.write(f"stop {label}\\n")
+                if ctx.settings.get("fail"):
+                    raise SystemExit("private stop detail")
+
+            return Plugin(name=ctx.settings["name"], stop=stop)
+        """,
+    )
+    log = isolated / "sysstop.log"
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        name = "sample_one"
+        label = "a"
+        log = {json.dumps(str(log))}
+
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        name = "sample_two"
+        label = "b"
+        fail = true
+        log = {json.dumps(str(log))}
+        """,
+    )
+    write_secrets(isolated)
+    extensions = Extensions(config.load(path), path=path, root=isolated / "state")
+    caplog.set_level("WARNING", logger="hermes_mcp_relay.plugins")
+    extensions.stop()
+    assert log.read_text().splitlines() == ["stop b", "stop a"]
+    assert "plugin stop failed sample_two SystemExit" in caplog.text
+    assert "private stop detail" not in caplog.text
+
+
+def test_worker_systemexit_continues():
+    background = cli.Background()
+    calls = []
+    done = threading.Event()
+
+    def work():
+        calls.append(1)
+        if len(calls) == 1:
+            raise SystemExit("private worker detail")
+        done.set()
+
+    background.worker("sample", Worker(every=0.01, fn=work))
+    assert done.wait(2)
+    background.stop()
+    assert len(calls) >= 2
+
+
+@pytest.mark.parametrize(
+    ("mode", "key"),
+    [("answer", "plugins.inboxes"), ("workers", "plugins.workers")],
+)
+def test_malformed_plugin_fields_are_config_errors(isolated, monkeypatch, mode, key):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            if ctx.settings["mode"] == "answer":
+                class Box:
+                    prefix = "ask-"
+
+                    def questions(self):
+                        return []
+
+                return Plugin(name="sample_bad", inboxes=[Box()])
+            return Plugin(name="sample_bad", workers=None)
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        mode = "{mode}"
+        """,
+    )
+    write_secrets(isolated)
+    with pytest.raises(ValueError, match=key):
+        Extensions(config.load(path), path=path, root=isolated / "state")
+
+
+@pytest.mark.parametrize("names", [("sample", "sample_b"), ("sample_b", "sample")])
+def test_plugin_name_prefix_conflict(isolated, monkeypatch, names):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            return Plugin(name=ctx.settings["name"])
+        """,
+    )
+    entries = ""
+    for name in names:
+        entries += f"""
+        [[plugins]]
+        use = "{mod}:create"
+        [plugins.settings]
+        name = "{name}"
+        """
+    path = write_config(isolated, entries)
+    write_secrets(isolated)
+    with pytest.raises(ValueError, match="plugins.name"):
+        Extensions(config.load(path), path=path, root=isolated / "state")
+
+
+def test_notify_reads_declared_plugin_secret_names(isolated):
+    path = write_config(
+        isolated,
+        """
+        [agents]
+        allow = ["default"]
+
+        [notify]
+        method = "none"
+
+        [[plugins]]
+        use = "sample_missing:create"
+        secrets = ["SAMPLE_TOKEN"]
+        """,
+    )
+    write_secrets(isolated, "SAMPLE_TOKEN=one\n")
+    cfg = config.load(path)
+    root = isolated / "state"
+    root.mkdir(mode=0o700)
+    worker = notify.Notifier(cfg, path, Ledger(root))
+    result, _ = worker.destination()
+    assert result == ("none", "", "")
+
+
+def run_cli(isolated, *args):
+    return subprocess.run(
+        [sys.executable, "-m", "hermes_mcp_relay.cli", *args],
+        env={
+            "HOME": str(isolated),
+            "PATH": str(isolated),
+            "LANG": "en_US.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+def test_rotate_key_with_declared_secret(isolated):
+    path = write_config(
+        isolated,
+        """
+        [agents]
+        allow = ["default"]
+
+        [[plugins]]
+        use = "sample_missing:create"
+        secrets = ["SAMPLE_TOKEN"]
+        """,
+    )
+    env = write_secrets(isolated, "SAMPLE_TOKEN=keep-me\n")
+    old = config.credentials(env, ("SAMPLE_TOKEN",))[0]["API_KEY"]
+    result = run_cli(isolated, "rotate-key", "--config", str(path))
+    assert result.returncode == 0, result.stderr
+    values = config.credentials(env, ("SAMPLE_TOKEN",))[0]
+    assert values["API_KEY"] != old and values["SAMPLE_TOKEN"] == "keep-me"
+
+
+def make_secret_check_config(isolated, monkeypatch, secrets):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            return Plugin(name="sample_check_secret")
+        """,
+    )
+    declared = ", ".join(json.dumps(s) for s in secrets)
+    return write_config(
+        isolated,
+        f"""
+        [agents]
+        allow = ["default"]
+
+        [log]
+        file = {json.dumps(str(isolated / "logs/relay.log"))}
+
+        [[plugins]]
+        use = "{mod}:create"
+        secrets = [{declared}]
+        """,
+    )
+
+
+def test_check_with_declared_secret_present(isolated, monkeypatch):
+    path = make_secret_check_config(isolated, monkeypatch, ["SAMPLE_TOKEN"])
+    secret = "present-secret-value"
+    write_secrets(isolated, f"SAMPLE_TOKEN={secret}\n")
+    before = {str(p.relative_to(isolated)) for p in isolated.rglob("*")}
+    result = run_cli(isolated, "check", "--config", str(path))
+    after = {str(p.relative_to(isolated)) for p in isolated.rglob("*")}
+    assert result.returncode == 0, result.stderr
+    assert "Configuration checked." in result.stdout
+    assert secret not in result.stdout + result.stderr
+    assert before == after
+
+
+def test_check_missing_secret_warns_name_only_and_creates_nothing(
+    isolated, monkeypatch
+):
+    path = make_secret_check_config(
+        isolated, monkeypatch, ["MISSING_TOKEN", "PRESENT_TOKEN"]
+    )
+    value = "present-secret-value"
+    write_secrets(isolated, f"PRESENT_TOKEN={value}\n")
+    before = {str(p.relative_to(isolated)) for p in isolated.rglob("*")}
+    result = run_cli(isolated, "check", "--config", str(path))
+    after = {str(p.relative_to(isolated)) for p in isolated.rglob("*")}
+    assert result.returncode == 0, result.stderr
+    assert "MISSING_TOKEN" in result.stderr
+    assert "PRESENT_TOKEN" not in result.stderr
+    assert value not in result.stdout + result.stderr
+    assert before == after
+    assert not (isolated / "logs/relay.log").exists()
+
+
+def test_malformed_plugin_is_cli_config_error(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            return Plugin(name="sample_bad_cli", workers=None)
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [agents]
+        allow = ["default"]
+
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    result = run_cli(isolated, "check", "--config", str(path))
+    assert result.returncode != 0
+    assert "plugins.workers" in result.stderr
+    assert "Traceback" not in result.stderr

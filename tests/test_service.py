@@ -237,11 +237,11 @@ def policy():
 
 
 def source_plugin(ctx):
-    return Plugin(name="sample_source", inboxes=[Source()])
+    return Plugin(name="sample_one", inboxes=[Source()])
 
 
 def source_plugin_again(ctx):
-    return Plugin(name="sample_source_again", inboxes=[Source()])
+    return Plugin(name="sample_two", inboxes=[Source()])
 
 
 def broken_plugin(ctx):
