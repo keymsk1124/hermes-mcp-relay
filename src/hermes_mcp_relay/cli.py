@@ -110,6 +110,7 @@ def serve(cfg, path, key, extensions, root):
     def handle_signal(signum, _frame):
         received.append(signum)
         if len(received) == 1:
+            extensions.deadline = time.monotonic() + REQUEST_SHUTDOWN_TIMEOUT
             server = box.get("server")
             if server is not None:
                 server.should_exit = True
@@ -170,7 +171,7 @@ def serve(cfg, path, key, extensions, root):
                     if not shutdown.is_set():
                         started = extensions.start(stop=shutdown.is_set)
                     if started and not shutdown.is_set():
-                        lane = Lane(cfg, ledger)
+                        lane = Lane(cfg, ledger, shutdown)
                         notify = Notifier(cfg, path, ledger)
                         background = Background(shutdown)
                         notify.tick(time.time(), baseline_only=True)

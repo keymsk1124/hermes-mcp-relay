@@ -245,9 +245,12 @@ class Ledger:
                 "select * from tasks where status in ('queued','running') order by queued,rowid"
             ).fetchall()
 
-    def start(self, row, cwd):
+    def start(self, row, cwd, stop_event=None):
         # Commit before Popen, even if a crash between the two costs the turn.
         with self.transaction() as db:
+            # Shutdown may have begun while this waited for the write lock.
+            if stop_event is not None and stop_event.is_set():
+                return 0
             return db.execute(
                 """update tasks set status='running',cwd=?,changed=?
                 where id=? and turn=? and status='queued'""",

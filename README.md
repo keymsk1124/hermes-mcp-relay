@@ -110,32 +110,54 @@ secrets = ["EXAMPLE_TOKEN"]
 key = "value"
 ```
 
-`use` is a `module:factory` reference. The relay imports the module, calls the factory with a `Context`, and expects a `Plugin` back. Factories run during both `check` and `serve` and should not have side effects. Error messages from a factory are shown only when they match a configuration key (for example `plugins.settings`); other exception text is replaced with a fixed error so secret values cannot leak. Each plugin needs a unique `name` matching `^[a-z][a-z0-9_]{0,31}$`; no name may equal another name followed by `_`. The name is also its table prefix and directory name under `<state>/plugins/`. Entries are processed in the order written.
+`use` is a `module:factory` reference. The relay imports the module, calls the factory with a `Context`, and expects a `Plugin` back. Factories run during both `check` and `serve` and should not have side effects. The text of a `ValueError` from a factory is shown only when it looks like a configuration key (for example `plugins.settings`) and contains none of the non-empty values in `secrets.env`; anything else is replaced with a fixed error. Each plugin needs a unique `name` matching `^[a-z][a-z0-9_]{0,31}$`. A name that starts with another plugin's name followed by `_` is rejected (for example, `sample` and `sample_b` cannot be used together). The name is also its table prefix and directory name under `<state>/plugins/`. Entries are processed in the order written.
 
 `Plugin` fields:
 
 - `messages` overrides core human-facing message keys for the configured language, including `marker` (the reply marker). Keys must be existing core keys, and two plugins cannot override the same key. Keys used before plugins load (`init`, `rotate-key`, `paused`, `disabled`, `config`) cannot be overridden. When the default message has format fields, the replacement must have exactly the same fields; fieldless messages are never formatted and may contain braces. `marker` must be a non-empty single line without leading or trailing whitespace.
-- `checks` are synchronous `(agent, text) -> str | None` functions. They see title and body together or an answer, with an empty agent for inbox replies, and return a refusal message or `None`.
-- `inboxes` expose `prefix`, `questions()` yielding `Question(id, title, body)` and `answer(id, answer)`. IDs must start with that prefix. Prefixes cannot overlap each other, `t_` or `job-`. Store answers atomically at the source. Failure to read one source leaves other results available.
+- `checks` are synchronous `(agent, text) -> str | None` functions. They see title and body together or an answer, with an empty agent for inbox replies, and return a refusal message or `None`. If a check raises or exceeds its time limit, the task or reply is not accepted.
+- `inboxes` expose `prefix`, `questions()` yielding `Question(id, title, body)` and `answer(id, answer)`. IDs must start with that prefix. Prefixes cannot overlap each other, `t_` or `job-`. Store the answer and close the question atomically at the source. A source whose `questions()` raises (including `SystemExit`) or exceeds its time limit is reported in `attention`, and the other results are still returned. When `answer()` exceeds its time limit the answer may already be stored, so `error` says that this could not be confirmed instead of reporting a failure.
 - `workers` are `Worker(every, fn)` entries. Each runs on its own thread and runs immediately after startup; after a call finishes the next waits `every` seconds. Exceptions, including `SystemExit`, log only the exception type and the worker continues on its next interval.
-- `schema(db)` runs in one transaction right after the ledger opens (after the state directories are prepared). It may create, alter or drop only tables, indexes, views and triggers whose name and target table (`tbl_name`) start with `<name>_`. `executescript()`, `commit()` and transaction statements are rejected while schema runs. Any other schema change rolls back all schema changes and exits. Classifying schema changes uses plain snapshot comparison, not SQL `LIKE`.
-- `start` runs in order after the listener socket and ledger lock are acquired and before MCP accepts requests. A plugin whose `start` fails must clean up anything it acquired itself because its own `stop` is not called; already-started plugins are stopped in reverse order and the relay exits. Signals received during startup stop the remaining starts; only plugins whose starts completed are stopped.
-- `stop` runs in reverse order on shutdown, including SIGTERM and SIGINT. Exceptions (including `SystemExit`) are logged and remaining plugins still stop. Shutdown first stops accepting MCP requests, then stops new lane turns, notifications and plugin workers, then calls plugin `stop` hooks in reverse order.
+- `schema(db)` runs in one transaction right after the ledger opens (after the state directories are prepared). It may create, alter or drop only tables, indexes, views and triggers whose name and target table (`tbl_name`) start with `<name>_`. `executescript()`, `commit()`, transaction statements and pragmas that set a value are rejected while schema runs. Pragmas that only read, such as `table_info`, are allowed. Changing any other table, index, view or trigger or `user_version`, changing `row_factory` or `text_factory` on `db`, or closing `db` rolls back all schema changes and exits with a configuration error. Changes are found by plain snapshot comparison, not SQL `LIKE`. Changes to rows in the relay's own tables are neither detected nor prevented, because plugins run in the relay process.
+- `start` runs in order after the listener socket and ledger lock are acquired and before MCP accepts requests. It normally has no time limit, and the relay does not continue until it returns. A plugin whose `start` fails must clean up anything it acquired itself because its own `stop` is not called; already-started plugins are stopped in reverse order and the relay exits. When a signal arrives during a `start`, the relay waits up to 3 seconds for that `start` to finish. It skips the remaining starts and stops the plugins whose starts completed, including one that completed during this wait, in reverse order. For a `start` that does not finish in time or fails, the relay logs the plugin name and exception type and does not call that plugin's `stop`.
+- `stop` runs in reverse order on shutdown, including SIGTERM and SIGINT. Each plugin's `start` and `stop` run on one thread dedicated to that plugin, so `stop` can close a SQLite connection that `start` opened. `create`, `schema`, `checks`, inboxes and `workers` run on other threads. Exceptions (including `SystemExit`) are logged and remaining plugins still stop. Shutdown first stops accepting MCP requests, then stops new lane turns, notifications and plugin workers, then calls plugin `stop` hooks in reverse order.
 - `tools`, `turns` and `destinations` are reserved for later versions; leave `turns` unset and `tools` and `destinations` empty. Any value is rejected before startup.
 
 `Context` provides `settings`, `data_dir` (`<state>/plugins/<name>`, mode `0700`), `profiles`, `tasks` (the ledger API), `secret(name)` and `check_secrets(text)`. `ctx.data_dir` and `ctx.tasks` are unavailable during `create` and raise an error there; directories are created by `serve` after the lock is taken and before schema runs. `ctx.secret(name)` accepts only names declared in that plugin's `secrets` list; declaring or requesting `API_KEY` is rejected. All declared plugin secret names are accepted when parsing `secrets.env`, while each plugin can still read only its own declarations. A declared secret missing from `secrets.env` returns an empty string (and `check` warns with the name only). It reads `secrets.env` on every call, so replacing a declared secret takes effect without restart. `ctx.check_secrets(text)` raises `Refuse` when the core secret check refuses the text.
 
-On the first SIGTERM or SIGINT the relay stops accepting MCP requests for up to 3 seconds, waits up to 3 seconds in total for the lane, notification and worker threads, and allows each plugin `start`, `stop` and `check` call up to 3 seconds. A second signal exits immediately with status 1. A graceful signal shutdown exits with status 0.
+The relay waits for plugin calls within these limits:
+
+| Call | Limit |
+| --- | --- |
+| Each function in `checks`, and `questions()` and `answer()` of an inbox | 3 seconds per call. After a signal, all of them together have until 3 seconds after the signal |
+| `start` | None. 3 seconds once a signal has arrived |
+| `stop` | 3 seconds per call |
+| `create`, `schema`, `workers` | None |
+
+When a call exceeds its limit the relay only stops waiting. The call itself keeps running and can overlap with later calls.
+
+On the first SIGTERM or SIGINT the relay waits up to 3 seconds to finish MCP requests and up to 3 seconds in total for the lane, notification and worker threads, and then calls plugin `stop` hooks. If a plugin holds a `ctx.tasks` transaction for a long time, a request waiting to write to the ledger can extend the MCP part to about 15 seconds. A second signal exits immediately with status 1. A graceful signal shutdown exits with status 0.
 
 The in-memory inbox example resets on restart. Plugin code runs in the relay process with the same privileges and is not isolated; inspect plugins before installing them.
 
 ## Security and execution
 
-The relay uses its own SQLite ledger and the Hermes CLI. Each agent handles one relay turn at a time. Different agents can run concurrently. The relay commits the start before launching and never automatically repeats an interrupted turn. Check for partial effects before creating another task. Waiting for cron cannot prevent a new job from starting later. On SIGTERM and SIGINT the relay stops accepting requests, stops the lane, notification and worker threads (including preventing new lane turns), and then calls plugin `stop` hooks in reverse order before exiting.
+The relay uses its own SQLite ledger and the Hermes CLI. Each agent handles one relay turn at a time. Different agents can run concurrently. The relay commits the start before launching and never automatically repeats an interrupted turn. Check for partial effects before creating another task. Waiting for cron cannot prevent a new job from starting later. After SIGTERM or SIGINT the relay starts no queued task. A task that was waiting for the ledger lock also stays `queued` and runs after the next start. The relay stops accepting requests, stops the lane, notification and worker threads, and then calls plugin `stop` hooks in reverse order.
 
-Request text travels over stdin. The relay passes only the `HOME` and `LANG` environment variables to Hermes, plus `HERMES_HOME` for a custom home. The ledger retains plaintext requests, replies and results. Request IDs are stored as SHA-256 hashes. Plugin secrets are read from `secrets.env` only when requested and are not added to Hermes's environment. Hermes may retain conversations or send data to model providers. The secret check is heuristic. Read [SECURITY.md](SECURITY.md) before enabling remote access.
+Request text travels over stdin. The relay passes only the `HOME` and `LANG` environment variables to Hermes, plus `HERMES_HOME` for a custom home. The ledger retains plaintext requests, replies and results. Request IDs are stored as SHA-256 hashes. The relay reads all of `secrets.env`, including plugin secrets, at startup, in the notification loop about every two seconds, on each `ctx.secret()` call and when checking the text of a factory's `ValueError`. Plugin secrets are not added to Hermes's environment. Hermes may retain conversations or send data to model providers. The secret check is heuristic. Read [SECURITY.md](SECURITY.md) before enabling remote access.
 
 A version 0 ledger is migrated automatically when the relay starts. After migration, do not use the ledger with versions from before this change: an older version would accept a retry with the same `request_id` as a new request.
+
+## Development
+
+```sh
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -q
+```
+
+The test that repeats SIGTERM right after startup 60 times is marked `slow` and is excluded by default. Run only that test with `uv run pytest -q -m slow`, or everything with `uv run pytest -q -m "slow or not slow"`.
 
 ## Limitations
 

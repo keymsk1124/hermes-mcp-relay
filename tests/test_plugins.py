@@ -12,10 +12,10 @@ from contextlib import closing
 import pytest
 import uvicorn
 
-from hermes_mcp_relay import cli, config, lane, notify, profiles
-from hermes_mcp_relay.ledger import Ledger
-from hermes_mcp_relay.messages import Refuse
-from hermes_mcp_relay.plugins import Extensions, Worker
+from hermes_mcp_relay import cli, config, lane, notify, plugins, profiles
+from hermes_mcp_relay.ledger import SCHEMA_VERSION, Ledger
+from hermes_mcp_relay.messages import EN, Refuse
+from hermes_mcp_relay.plugins import Extensions, Plugin, Question, Worker
 from hermes_mcp_relay.service import Service
 
 
@@ -1051,6 +1051,25 @@ def test_create_cannot_use_data_dir_or_tasks(isolated, monkeypatch, mode):
             'db.execute("create unique index sample_escape_idx on tasks(id)")',
             {"sample_escape_idx"},
         ),
+        ("user-version", 'db.execute("pragma user_version = 3")', set()),
+        ("user-version-call", 'db.execute("PRAGMA main.User_Version(3)")', set()),
+        (
+            "user-version-swallowed",
+            """db.set_authorizer(None)
+db.execute("pragma user_version = 3")""",
+            set(),
+        ),
+        ("writable-schema", 'db.execute("pragma writable_schema = on")', set()),
+        ("writable-schema-case", 'db.execute("PRAGMA Writable_Schema=ON")', set()),
+        ("row-factory", "db.row_factory = lambda c, r: {}", set()),
+        ("row-factory-tuple", "db.row_factory = None", set()),
+        ("text-factory", "db.text_factory = bytes", set()),
+        ("text-factory-same", "db.text_factory = lambda b: b.decode()", set()),
+        (
+            "close",
+            'db.execute("create table sample_escape_gone(id text)")\ndb.close()',
+            {"sample_escape_gone"},
+        ),
     ],
 )
 def test_schema_escape_rejected(isolated, monkeypatch, label, body, forbidden):
@@ -1082,8 +1101,39 @@ def test_schema_escape_rejected(isolated, monkeypatch, label, body, forbidden):
     with closing(sqlite3.connect(root / "ledger.sqlite")) as db:
         names = {row[0] for row in db.execute("select name from sqlite_master")}
         columns = {row[1] for row in db.execute("pragma table_info(tasks)")}
+        version = db.execute("pragma user_version").fetchone()[0]
     assert not forbidden & names
     assert "extra" not in columns
+    assert version == SCHEMA_VERSION
+
+
+def test_schema_may_read_pragmas(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            def schema(db):
+                db.execute("create table if not exists sample_read_item(id text)")
+                columns = {r[1] for r in db.execute("pragma table_info(sample_read_item)")}
+                assert db.execute("pragma user_version").fetchone()[0] == 1
+                if "extra" not in columns:
+                    db.execute("alter table sample_read_item add column extra text")
+            return Plugin(name="sample_read", schema=schema)
+        """,
+    )
+    path = write_config(isolated, f'[[plugins]]\nuse = "{mod}:create"\n')
+    write_secrets(isolated)
+    root = isolated / "state"
+    root.mkdir(mode=0o700)
+    for _ in range(2):
+        ledger = Ledger(root)
+        Extensions(config.load(path), path=path, root=root).apply_schema(ledger)
+    with ledger.connect() as db:
+        columns = [r[1] for r in db.execute("pragma table_info(sample_read_item)")]
+    assert columns == ["id", "extra"]
 
 
 def test_schema_escape_rejected_on_second_start(isolated, monkeypatch):
@@ -1159,6 +1209,216 @@ def test_create_error_does_not_expose_secret(isolated, monkeypatch, source):
         Extensions(config.load(path), path=path, root=isolated / "state")
     assert str(error.value) == "plugins.settings"
     assert secret not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ('ctx.secret("SAMPLE_TOKEN")', "plugins.settings"),
+        ('"plugins." + ctx.secret("SAMPLE_TOKEN") + ".x"', "plugins.settings"),
+        ('ctx.settings["other"]', "plugins.settings"),
+        ('"plugins.settings.port"', "plugins.settings.port"),
+    ],
+)
+def test_create_error_with_key_shaped_secret(
+    isolated, monkeypatch, expression, expected
+):
+    mod = module(
+        isolated, monkeypatch, f"def create(ctx):\n    raise ValueError({expression})\n"
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        secrets = ["SAMPLE_TOKEN", "EMPTY_TOKEN", "OTHER_TOKEN"]
+        [plugins.settings]
+        other = "other.key-shaped_value"
+        """,
+    )
+    write_secrets(
+        isolated,
+        "SAMPLE_TOKEN=key-shaped.secret_1\nEMPTY_TOKEN=\n"
+        "OTHER_TOKEN=other.key-shaped_value\n",
+    )
+    with pytest.raises(ValueError) as error:
+        Extensions(config.load(path), path=path, root=isolated / "state")
+    assert str(error.value) == expected
+
+
+def make_extensions(isolated, monkeypatch, *items):
+    """Extensions for Plugin objects built by the test itself."""
+    entries = []
+    for index, plugin in enumerate(items):
+        name = f"make_{index}"
+        monkeypatch.setitem(globals(), name, lambda ctx, plugin=plugin: plugin)
+        entries.append({"use": f"{__name__}:{name}"})
+    cfg = config.Config(agents={"allow": ["default"]}, plugins=entries)
+    return Extensions(cfg, root=isolated / "state")
+
+
+def test_start_has_no_limit_without_signal(isolated, monkeypatch):
+    monkeypatch.setattr(plugins, "PLUGIN_TIMEOUT", 0.1)
+    done = []
+
+    def start():
+        time.sleep(0.5)
+        done.append(True)
+
+    extensions = make_extensions(
+        isolated, monkeypatch, Plugin(name="sample_slow", start=start)
+    )
+    assert extensions.start(stop=lambda: False) is True
+    assert done == [True]
+
+
+def test_start_and_stop_share_one_thread_per_plugin(isolated, monkeypatch, caplog):
+    threads = {}
+
+    def make(name):
+        def start():
+            threads[name] = [threading.get_ident(), sqlite3.connect(":memory:")]
+
+        def stop():
+            threads[name][1].close()
+            threads[name].append(threading.get_ident())
+
+        return Plugin(name=name, start=start, stop=stop)
+
+    extensions = make_extensions(
+        isolated, monkeypatch, make("sample_a"), make("sample_b")
+    )
+    assert extensions.start()
+    extensions.stop()
+    assert "plugin stop failed" not in caplog.text
+    for first, _, last in threads.values():
+        assert first == last != threading.get_ident()
+    assert threads["sample_a"][0] != threads["sample_b"][0]
+
+
+def test_start_abandoned_after_signal(isolated, monkeypatch, caplog):
+    monkeypatch.setattr(plugins, "PLUGIN_TIMEOUT", 0.2)
+    release = threading.Event()
+    stops = []
+    extensions = make_extensions(
+        isolated,
+        monkeypatch,
+        Plugin(name="sample_a", stop=lambda: stops.append("a")),
+        Plugin(
+            name="sample_b",
+            start=lambda: release.wait(5),
+            stop=lambda: stops.append("b"),
+        ),
+        Plugin(name="sample_c", stop=lambda: stops.append("c")),
+    )
+    signalled = threading.Event()
+    threading.Timer(0.1, signalled.set).start()
+    try:
+        assert extensions.start(stop=signalled.is_set) is False
+    finally:
+        release.set()
+    assert stops == ["a"]
+    assert "plugin start failed sample_b CallTimeout" in caplog.text
+
+
+def test_start_failing_after_signal_is_a_normal_shutdown(isolated, monkeypatch, caplog):
+    signalled = threading.Event()
+    stops = []
+
+    def start():
+        signalled.set()
+        raise RuntimeError("private start detail")
+
+    extensions = make_extensions(
+        isolated,
+        monkeypatch,
+        Plugin(name="sample_a", stop=lambda: stops.append("a")),
+        Plugin(name="sample_b", start=start, stop=lambda: stops.append("b")),
+    )
+    assert extensions.start(stop=signalled.is_set) is False
+    assert stops == ["a"]
+    assert "plugin start failed sample_b RuntimeError" in caplog.text
+    assert "private start detail" not in caplog.text
+
+
+class Box:
+    def __init__(self, prefix, questions=None, answer=None):
+        self.prefix = prefix
+        self._questions = questions
+        self._answer = answer
+
+    def questions(self):
+        if self._questions:
+            self._questions()
+        yield Question(self.prefix + "1", "color", "Which?")
+
+    def answer(self, id, answer):
+        if self._answer:
+            self._answer()
+
+
+def fail(error):
+    raise error
+
+
+def test_inbox_limits_and_failures(isolated, monkeypatch):
+    monkeypatch.setattr(plugins, "PLUGIN_TIMEOUT", 0.2)
+    release = threading.Event()
+    extensions = make_extensions(
+        isolated,
+        monkeypatch,
+        Plugin(
+            name="sample_inbox",
+            inboxes=[
+                Box("hang-", questions=lambda: release.wait(5)),
+                Box("exit-", questions=lambda: fail(SystemExit("private"))),
+                Box("ok-"),
+                Box("slow-", answer=lambda: release.wait(5)),
+                Box("quit-", answer=lambda: fail(SystemExit("private"))),
+                Box("late-", answer=lambda: fail(TimeoutError("private"))),
+            ],
+        ),
+    )
+    root = isolated / "state"
+    root.mkdir(mode=0o700)
+    service = Service(extensions.cfg, Ledger(root), extensions)
+    try:
+        listing = service.listing("inbox")
+        assert [item["id"] for item in listing["items"]] == [
+            "ok-1",
+            "slow-1",
+            "quit-1",
+            "late-1",
+        ]
+        assert listing["attention"] == {"hang-": EN["source"], "exit-": EN["source"]}
+        assert service.reply("ok-1", "red") == {"id": "ok-1", "status": "done"}
+        for key, message in (
+            ("hang-1", "source"),
+            ("exit-1", "source"),
+            ("slow-1", "unconfirmed"),
+            ("quit-1", "source"),
+            ("late-1", "source"),
+        ):
+            with pytest.raises(Refuse) as error:
+                service.reply(key, "red")
+            assert str(error.value) == EN[message]
+    finally:
+        release.set()
+
+
+def test_calls_share_the_shutdown_deadline(isolated, monkeypatch):
+    calls = []
+    extensions = make_extensions(
+        isolated,
+        monkeypatch,
+        Plugin(name="sample_deadline", checks=[lambda agent, text: calls.append(text)]),
+    )
+    extensions.deadline = time.monotonic() + 5
+    extensions.check("default", "before")
+    extensions.deadline = time.monotonic() - 1
+    with pytest.raises(plugins.CallTimeout):
+        extensions.check("default", "after")
+    assert calls == ["before"]
 
 
 @pytest.mark.parametrize(

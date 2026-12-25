@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import errno
+import fcntl
 import hmac
 import json
 import os
@@ -24,6 +25,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from hermes_mcp_relay import config
 from hermes_mcp_relay.ledger import Ledger
+from hermes_mcp_relay.messages import EN
 from hermes_mcp_relay.plugins import Extensions
 from hermes_mcp_relay.service import Service
 
@@ -1035,17 +1037,71 @@ def queued_status(isolated):
     return row[0]
 
 
+def run_serve(isolated, path):
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "hermes_mcp_relay.cli",
+            "serve",
+            "--config",
+            str(path),
+        ],
+        env={
+            "HOME": str(isolated),
+            "PATH": str(isolated),
+            "LANG": "en_US.UTF-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+async def post_tool(url, key, tool, **arguments):
+    """One tool call without an MCP session, which would fail with the server."""
+    async with httpx.AsyncClient(trust_env=False, timeout=20) as http:
+        response = await http.post(
+            url,
+            headers={
+                "Authorization": "Bearer " + key,
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments},
+            },
+        )
+    result = response.json()["result"]
+    assert not result.get("isError"), result
+    return result["structuredContent"]
+
+
+async def wait_file(path):
+    for _ in range(250):
+        if path.exists():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"{path.name} was not written")
+
+
 @pytest.mark.parametrize(
     ("stage", "expected_lines"),
     [
         ("schema", None),
-        ("alpha", ["start alpha"]),
+        ("alpha", ["start alpha", "start alpha done", "stop alpha"]),
         (
             "beta",
             [
                 "start alpha",
                 "start alpha done",
                 "start beta",
+                "start beta done",
+                "stop beta",
                 "stop alpha",
             ],
         ),
@@ -1057,6 +1113,8 @@ def queued_status(isolated):
                 "start beta",
                 "start beta done",
                 "start gamma",
+                "start gamma done",
+                "stop gamma",
                 "stop beta",
                 "stop alpha",
             ],
@@ -1155,7 +1213,8 @@ log = {json.dumps(str(log))}
         assert lines == expected_lines
 
 
-def test_sigterm_immediately_after_listening(isolated):
+@pytest.mark.parametrize("count", [5, pytest.param(60, marks=pytest.mark.slow)])
+def test_sigterm_immediately_after_listening(isolated, count):
     async def once(path, url, key):
         process = await asyncio.create_subprocess_exec(
             sys.executable,
@@ -1195,10 +1254,60 @@ def test_sigterm_immediately_after_listening(isolated):
 
     async def scenario():
         path, url, key, _ = setup(isolated)
-        for _ in range(60):
+        for _ in range(count):
             assert await once(path, url, key)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("moment", ["__init__", "run", "startup", "main_loop"])
+def test_sigterm_at_fixed_server_moment(isolated, moment):
+    """The signal arrives as this uvicorn.Server method is entered."""
+    log = isolated / "moment.log"
+    (isolated / "sample_moment.py").write_text(
+        textwrap.dedent(
+            f"""
+            import os
+            import signal
+            import uvicorn
+            from pathlib import Path
+            from hermes_mcp_relay.plugins import Plugin
+
+            log = Path({str(log)!r})
+            original = getattr(uvicorn.Server, {moment!r})
+
+            def signalled(self, *args, **kwargs):
+                with log.open("a") as f:
+                    f.write("signal\\n")
+                os.kill(os.getpid(), signal.SIGTERM)
+                return original(self, *args, **kwargs)
+
+            setattr(uvicorn.Server, {moment!r}, signalled)
+
+            def create(ctx):
+                def write(message):
+                    with log.open("a") as f:
+                        f.write(message + "\\n")
+
+                return Plugin(
+                    name="sample_moment",
+                    start=lambda: write("start"),
+                    stop=lambda: write("stop"),
+                )
+            """
+        )
+    )
+    path, _, _, _ = setup(isolated)
+    path.write_text(path.read_text() + '\n[[plugins]]\nuse = "sample_moment:create"\n')
+    queue_task(isolated)
+    started = time.monotonic()
+    result = run_serve(isolated, path)
+    assert result.returncode == 0, result.stderr
+    assert time.monotonic() - started < 6
+    expected = ["signal"] if moment == "__init__" else ["start", "signal", "stop"]
+    assert log.read_text().splitlines() == expected
+    if moment == "__init__":
+        assert queued_status(isolated) == "queued"
 
 
 def test_second_signal_forces_exit(isolated):
@@ -1321,7 +1430,11 @@ def test_stop_limit_for_hanging_start(isolated):
                             f.write("start start\\n")
                         time.sleep(10)
 
-                    return Plugin(name="sample_hang_start", start=start)
+                    def stop():
+                        with log.open("a") as f:
+                            f.write("stop\\n")
+
+                    return Plugin(name="sample_hang_start", start=start, stop=stop)
                 """
             )
         )
@@ -1349,19 +1462,17 @@ log = {json.dumps(str(log))}
                 "PYTHONDONTWRITEBYTECODE": "1",
             },
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
         try:
-            for _ in range(100):
-                if log.exists():
-                    break
-                await asyncio.sleep(0.02)
-            assert log.exists()
+            await wait_file(log)
             process.send_signal(signal.SIGTERM)
             started = time.monotonic()
-            await asyncio.wait_for(process.wait(), 3)
-            assert time.monotonic() - started < 2
+            _, stderr = await asyncio.wait_for(process.communicate(), 6)
+            assert 2.5 < time.monotonic() - started < 5
             assert process.returncode == 0
+            assert b"plugin start failed sample_hang_start CallTimeout" in stderr
+            assert log.read_text() == "start start\n"
         finally:
             if process.returncode is None:
                 process.kill()
@@ -1437,33 +1548,276 @@ use = "sample_hang_check:create"
 marker = {json.dumps(str(marker))}
 """
         )
-        try:
-            async with running(path, url, key) as (process, session):
-                request = asyncio.create_task(
-                    call(
-                        session,
-                        "submit_task",
-                        title="work",
-                        body="text",
-                        request_id="hanging-check",
-                    )
+        async with serving(path, url, key) as process:
+            started = time.monotonic()
+            result = await post_tool(
+                url, key, "submit_task", title="a", body="b", request_id="limit-1"
+            )
+            assert result == {"error": EN["unavailable"]}
+            assert 2.5 < time.monotonic() - started < 5
+            marker.unlink()
+            request = asyncio.create_task(
+                post_tool(
+                    url, key, "submit_task", title="a", body="b", request_id="limit-2"
                 )
-                for _ in range(100):
-                    if marker.exists():
-                        break
-                    await asyncio.sleep(0.02)
-                assert marker.exists()
-                process.send_signal(signal.SIGTERM)
-                started = time.monotonic()
-                await asyncio.wait_for(process.wait(), 8)
-                assert time.monotonic() - started < 7
-                assert process.returncode == 0
-                request.cancel()
-                await asyncio.gather(request, return_exceptions=True)
-        except ExceptionGroup:
-            pass
+            )
+            await wait_file(marker)
+            process.send_signal(signal.SIGTERM)
+            started = time.monotonic()
+            await asyncio.wait_for(process.wait(), 8)
+            assert time.monotonic() - started < 5
+            assert process.returncode == 0
+            await asyncio.gather(request, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+def test_stop_limit_for_hanging_inboxes(isolated):
+    """Two sources share one limit once the signal has arrived."""
+
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        marker = isolated / "questions-started"
+        (isolated / "sample_hang_inbox.py").write_text(
+            textwrap.dedent(
+                f"""
+                import time
+                from pathlib import Path
+                from hermes_mcp_relay.plugins import Plugin
+
+                class Box:
+                    def __init__(self, prefix):
+                        self.prefix = prefix
+
+                    def questions(self):
+                        Path({str(marker)!r}).touch()
+                        time.sleep(10)
+                        return []
+
+                    def answer(self, id, answer):
+                        pass
+
+                def create(ctx):
+                    return Plugin(
+                        name="sample_hang_inbox",
+                        inboxes=[Box("ask-"), Box("other-")],
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text() + '\n[[plugins]]\nuse = "sample_hang_inbox:create"\n'
+        )
+        async with serving(path, url, key) as process:
+            request = asyncio.create_task(
+                post_tool(url, key, "list_items", kind="inbox")
+            )
+            await wait_file(marker)
+            process.send_signal(signal.SIGTERM)
+            started = time.monotonic()
+            await asyncio.wait_for(process.wait(), 14)
+            assert time.monotonic() - started < 5
+            assert process.returncode == 0
+            await asyncio.gather(request, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_inbox_systemexit_does_not_stop_relay(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        (isolated / "sample_exit_inbox.py").write_text(
+            textwrap.dedent(
+                """
+                from hermes_mcp_relay.plugins import Plugin, Question
+
+                class Bad:
+                    prefix = "bad-"
+
+                    def questions(self):
+                        raise SystemExit("private questions detail")
+
+                    def answer(self, id, answer):
+                        pass
+
+                class Ask:
+                    prefix = "ask-"
+
+                    def questions(self):
+                        return [Question("ask-1", "color", "Which?")]
+
+                    def answer(self, id, answer):
+                        raise SystemExit("private answer detail")
+
+                def create(ctx):
+                    return Plugin(name="sample_exit_inbox", inboxes=[Bad(), Ask()])
+                """
+            )
+        )
+        path.write_text(
+            path.read_text() + '\n[[plugins]]\nuse = "sample_exit_inbox:create"\n'
+        )
+        async with serving(path, url, key) as process:
+            listing = await post_tool(url, key, "list_items", kind="inbox")
+            assert [item["id"] for item in listing["items"]] == ["ask-1"]
+            assert listing["attention"] == {"bad-": EN["source"]}
+            result = await post_tool(url, key, "reply", id="ask-1", answer="red")
+            assert result == {"error": EN["source"]}
+            assert process.returncode is None
+            process.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), 5)
+            assert process.returncode == 0
+        assert "private" not in (isolated / "output").read_text()
+
+    asyncio.run(scenario())
+
+
+def test_sigterm_during_check_does_not_start_queued_task(isolated):
+    """The lane is waiting for the write lock that submit holds during check."""
+
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        marker = isolated / "slow-check"
+        (isolated / "sample_slow_check.py").write_text(
+            textwrap.dedent(
+                f"""
+                import time
+                from pathlib import Path
+                from hermes_mcp_relay.plugins import Plugin
+
+                def create(ctx):
+                    def check(agent, text):
+                        if "slow" in text:
+                            Path({str(marker)!r}).touch()
+                            time.sleep(0.8)
+
+                    def stop():
+                        time.sleep(1)
+
+                    return Plugin(name="sample_slow_check", checks=[check], stop=stop)
+                """
+            )
+        )
+        path.write_text(
+            path.read_text() + '\n[[plugins]]\nuse = "sample_slow_check:create"\n'
+        )
+        ledger = isolated / ".local/state/hermes-mcp-relay/ledger.sqlite"
+
+        def status(task):
+            with closing(sqlite3.connect(ledger)) as db:
+                return db.execute(
+                    "select status from tasks where id=?", (task,)
+                ).fetchone()[0]
+
+        async with serving(path, url, key) as process:
+            # A cycle can fall between the two submits. Then try once more.
+            for attempt in range(5):
+                task = (
+                    await post_tool(
+                        url,
+                        key,
+                        "submit_task",
+                        title="waiting",
+                        body="normal",
+                        request_id=f"waiting-{attempt}",
+                    )
+                )["id"]
+                request = asyncio.create_task(
+                    post_tool(
+                        url,
+                        key,
+                        "submit_task",
+                        title="slow",
+                        body="slow",
+                        request_id=f"slow-{attempt}",
+                    )
+                )
+                await wait_file(marker)
+                if status(task) == "queued":
+                    break
+                await request
+                marker.unlink()
+                for _ in range(200):
+                    if status(task) == "done":
+                        break
+                    await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("the lane always started the task first")
+            calls = isolated / "calls"
+            before = calls.read_text() if calls.exists() else ""
+            # Cycles are 0.5 seconds apart, so one is waiting for the lock now.
+            await asyncio.sleep(0.6)
+            process.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), 8)
+            assert process.returncode == 0
+            await asyncio.gather(request, return_exceptions=True)
+        assert status(task) == "queued"
+        assert (calls.read_text() if calls.exists() else "") == before
+
+    asyncio.run(scenario())
+
+
+def test_sigterm_during_start_stops_on_the_same_thread(isolated):
+    log = isolated / "thread.log"
+    (isolated / "sample_thread.py").write_text(
+        textwrap.dedent(
+            f"""
+            import os
+            import signal
+            import sqlite3
+            import time
+            from pathlib import Path
+            from hermes_mcp_relay.plugins import Plugin
+
+            def create(ctx):
+                log = Path({str(log)!r})
+                opened = []
+
+                def start():
+                    opened.append(sqlite3.connect(ctx.data_dir / "own.sqlite"))
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(1)
+                    log.write_text("started\\n")
+
+                def stop():
+                    opened[0].execute("create table closed(id)")
+                    opened[0].close()
+                    with log.open("a") as f:
+                        f.write("closed\\n")
+
+                return Plugin(name="sample_thread", start=start, stop=stop)
+            """
+        )
+    )
+    path, _, _, _ = setup(isolated)
+    path.write_text(path.read_text() + '\n[[plugins]]\nuse = "sample_thread:create"\n')
+    result = run_serve(isolated, path)
+    assert result.returncode == 0, result.stderr
+    assert log.read_text().splitlines() == ["started", "closed"]
+    assert "plugin stop failed" not in result.stderr
+
+
+def test_state_is_prepared_only_with_the_lock(isolated):
+    (isolated / "sample_locked.py").write_text(
+        textwrap.dedent(
+            """
+            from hermes_mcp_relay.plugins import Plugin
+
+            def create(ctx):
+                return Plugin(name="sample_locked")
+            """
+        )
+    )
+    path, _, _, _ = setup(isolated)
+    path.write_text(path.read_text() + '\n[[plugins]]\nuse = "sample_locked:create"\n')
+    root = isolated / ".local/state/hermes-mcp-relay"
+    root.mkdir(mode=0o700, parents=True)
+    with (root / "server.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = run_serve(isolated, path)
+    assert result.returncode == 1
+    assert EN["running"] in result.stderr
+    assert [p.name for p in root.iterdir()] == ["server.lock"]
 
 
 def test_stop_limit_for_incomplete_request_body(isolated):

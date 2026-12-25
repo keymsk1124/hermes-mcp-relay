@@ -164,6 +164,33 @@ def test_lanes_and_cron_wait(service, monkeypatch):
     assert launched == ["default", "second"]
 
 
+def test_ledger_does_not_start_after_stop(service):
+    key = service.submit("title", "text", "stop-start")["id"]
+    row = service.ledger.active()[0]
+    stop = threading.Event()
+    stop.set()
+    assert service.ledger.start(row, Path.home(), stop) == 0
+    assert service.result(key)["status"] == "queued"
+    stop.clear()
+    assert service.ledger.start(row, Path.home(), stop) == 1
+
+
+def test_lane_stops_between_rows(service, monkeypatch):
+    for i, agent in enumerate(("default", "second")):
+        service.submit("title", "text", str(i), agent)
+    stop = threading.Event()
+    worker = lane.Lane(service.cfg, service.ledger, stop)
+    begun = []
+
+    def begin(row):
+        begun.append(row["agent"])
+        stop.set()
+
+    monkeypatch.setattr(worker, "begin", begin)
+    worker.cycle()
+    assert begun == ["default"]
+
+
 def test_held_lock(service, monkeypatch):
     key = service.submit("title", "text", "req")["id"]
     worker = lane.Lane(service.cfg, service.ledger)
@@ -771,7 +798,7 @@ def test_lane_start_failure_passes_turn(service, monkeypatch):
     (service.cfg.hermes.root / "profiles/second/profile.yaml").unlink()
     original = service.ledger.start
 
-    def start_then_advance(current, cwd):
+    def start_then_advance(current, cwd, stop_event=None):
         result = original(current, cwd)
         with service.ledger.transaction() as db:
             db.execute("update tasks set turn=1 where id=?", (key,))

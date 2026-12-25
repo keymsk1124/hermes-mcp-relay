@@ -29,3 +29,7 @@ source-include = ["README.ja.md", "SECURITY.md", "config.example.toml", "example
 
 [tool.ruff.lint]
 extend-select = ["I"]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not slow'"
+markers = ["slow: repeats a process test many times; excluded unless selected with -m"]

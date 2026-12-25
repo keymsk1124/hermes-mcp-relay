@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
+from queue import SimpleQueue
 from string import Formatter
 from types import MappingProxyType
 from typing import Protocol
@@ -21,6 +22,21 @@ LOG = logging.getLogger(__name__)
 PLUGIN_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 PLUGIN_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 PLUGIN_TIMEOUT = 3.0
+# These take an argument but only read. Any other pragma with one sets a value.
+READ_PRAGMAS = frozenset(
+    {
+        "foreign_key_check",
+        "foreign_key_list",
+        "index_info",
+        "index_list",
+        "index_xinfo",
+        "integrity_check",
+        "quick_check",
+        "table_info",
+        "table_list",
+        "table_xinfo",
+    }
+)
 PRELOAD_KEYS = frozenset({"init", "rotate-key", "paused", "disabled", "config"})
 SECRET = re.compile(
     r"(?:bearer\s+\S+|(?:api[_ -]?key|access[_ -]?token|token|password|パスワード|トークン)\s*[:=：]\s*\S+|-----begin [a-z ]*private key|(?:sk-|gh[pousr]_|github_pat_|xox[bpar]-|akia)[a-z0-9_-]{12,}|eyj[\w-]+\.[\w-]+\.[\w-]+|(?<!\d)(?:\d[ -]?){12,18}\d(?!\d))",
@@ -84,33 +100,60 @@ class _Tasks:
         return getattr(self._get(), name)
 
 
-class _Aborted(Exception):
-    pass
+class CallTimeout(TimeoutError):
+    """The relay stopped waiting. The plugin call itself may still be running."""
 
 
-def _call_bounded(fn, *, timeout=PLUGIN_TIMEOUT, abort=None):
-    box = []
-    done = threading.Event()
+class _Call:
+    def __init__(self, fn):
+        self._fn = fn
+        self._done = threading.Event()
+        self._value = None
+        self._error = None
 
-    def runner():
+    def run(self):
         try:
-            box.append((True, fn()))
+            self._value = self._fn()
         except BaseException as error:  # noqa: BLE001
-            box.append((False, error))
+            self._error = error
         finally:
-            done.set()
+            self._done.set()
 
-    threading.Thread(target=runner, daemon=True).start()
-    deadline = time.monotonic() + timeout
-    while not done.wait(0.02):
-        if abort is not None and abort():
-            raise _Aborted()
-        if time.monotonic() >= deadline:
-            raise TimeoutError()
-    ok, value = box[0]
-    if not ok:
-        raise value
-    return value
+    def wait(self, timeout):
+        return self._done.wait(timeout)
+
+    def result(self, timeout):
+        if not self._done.wait(timeout):
+            raise CallTimeout()
+        if self._error is not None:
+            raise self._error
+        return self._value
+
+
+class _PluginThread:
+    """One thread per plugin, so that stop can use what start opened there."""
+
+    def __init__(self):
+        self._calls = None
+
+    @staticmethod
+    def _loop(calls):
+        while (call := calls.get()) is not None:
+            call.run()
+
+    def submit(self, fn):
+        if self._calls is None:
+            calls = SimpleQueue()
+            threading.Thread(target=self._loop, args=(calls,), daemon=True).start()
+            self._calls = calls
+        call = _Call(fn)
+        self._calls.put(call)
+        return call
+
+    def close(self):
+        if self._calls is not None:
+            self._calls.put(None)
+            self._calls = None
 
 
 def check_secrets(cfg, text):
@@ -208,10 +251,55 @@ def _schema_objects(db):
     }
 
 
-def _no_transaction(action, _arg1, _arg2, _dbname, _source):
+def _user_version(db):
+    return db.execute("pragma user_version").fetchone()[0]
+
+
+def _authorize_schema(action, arg1, arg2, _dbname, _source):
     if action == sqlite3.SQLITE_TRANSACTION:
         return sqlite3.SQLITE_DENY
+    if (
+        action == sqlite3.SQLITE_PRAGMA
+        and arg2 is not None
+        and arg1.lower() not in READ_PRAGMAS
+    ):
+        return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK
+
+
+def _apply_schema(db, plugin):
+    prefix = plugin.name + "_"
+    factories = (db.row_factory, db.text_factory)
+    version = _user_version(db)
+    before = _schema_objects(db)
+    db.set_authorizer(_authorize_schema)
+    try:
+        plugin.schema(db)
+    finally:
+        db.set_authorizer(None)
+    if (db.row_factory, db.text_factory) != factories or _user_version(db) != version:
+        raise ValueError("plugins.schema")
+    after = _schema_objects(db)
+    for key in before.keys() | after.keys():
+        if before.get(key) == after.get(key):
+            continue
+        _kind, name = key
+        tbl_name = (after.get(key) or before.get(key))[0]
+        if not name.startswith(prefix) or not tbl_name.startswith(prefix):
+            raise ValueError("plugins.schema")
+
+
+def _create_error(text, path, names):
+    """The setting to report for a factory's ValueError, never a secret value."""
+    if not PLUGIN_KEY.fullmatch(text):
+        return "plugins.settings"
+    try:
+        values, _ = config.credentials(path.with_name("secrets.env"), names)
+    except (OSError, ValueError):
+        return "plugins.settings"
+    if any(value.strip() and value.strip() in text for value in values.values()):
+        return "plugins.settings"
+    return text
 
 
 class Extensions:
@@ -225,6 +313,9 @@ class Extensions:
         root = root or Path.home() / ".local/state/hermes-mcp-relay"
         self.root = Path(root)
         self._tasks = _Tasks()
+        self._threads: dict[str, _PluginThread] = {}
+        # Set by the first signal: calls for MCP requests share what is left.
+        self.deadline = None
         overrides: dict[str, str] = {}
         names = set()
         plugins_root = self.root / "plugins"
@@ -236,8 +327,7 @@ class Extensions:
             except KeyboardInterrupt:
                 raise
             except ValueError as error:
-                text = str(error)
-                key = text if PLUGIN_KEY.fullmatch(text) else "plugins.settings"
+                key = _create_error(str(error), Path(path), cfg.secret_names())
                 raise ValueError(key) from None
             except BaseException:  # noqa: BLE001
                 raise ValueError("plugins.use") from None
@@ -286,9 +376,9 @@ class Extensions:
                 _signature(answer, "", "", key="plugins.inboxes")
                 self.sources[prefix] = inbox
             self.plugins.append(plugin)
+            self._threads[plugin.name] = _PluginThread()
             self.contexts.append(context)
         cfg.override_messages(overrides)
-        self._started = False
 
     @staticmethod
     def _validate(plugin, cfg):
@@ -342,88 +432,117 @@ class Extensions:
         self._tasks.bind(ledger)
 
     def apply_schema(self, ledger):
-        with ledger.transaction() as db:
-            for plugin in self.plugins:
-                if plugin.schema is None:
-                    continue
-                prefix = plugin.name + "_"
-                before = _schema_objects(db)
-                db.set_authorizer(_no_transaction)
-                try:
-                    plugin.schema(db)
-                except KeyboardInterrupt:
-                    raise
-                except BaseException:  # noqa: BLE001
-                    raise ValueError("plugins.schema") from None
-                finally:
-                    db.set_authorizer(None)
-                after = _schema_objects(db)
-                for key in before.keys() | after.keys():
-                    if before.get(key) == after.get(key):
-                        continue
-                    _kind, name = key
-                    tbl_name = (after.get(key) or before.get(key))[0]
-                    if not name.startswith(prefix) or not tbl_name.startswith(prefix):
-                        raise ValueError("plugins.schema")
-
-    def _safe_stop(self, plugin):
-        if plugin.stop is None:
-            return
+        rejected = False
         try:
-            _call_bounded(plugin.stop)
-        except KeyboardInterrupt:
-            raise
-        except BaseException as error:  # noqa: BLE001
-            LOG.warning("plugin stop failed %s %s", plugin.name, type(error).__name__)
+            with ledger.transaction() as db:
+                for plugin in self.plugins:
+                    if plugin.schema is None:
+                        continue
+                    try:
+                        _apply_schema(db, plugin)
+                    except KeyboardInterrupt:
+                        raise
+                    except BaseException:  # noqa: BLE001
+                        rejected = True
+                        raise ValueError("plugins.schema") from None
+        except sqlite3.Error:
+            # The rollback fails too when schema closed the connection.
+            if not rejected:
+                raise
+            raise ValueError("plugins.schema") from None
 
     def _stop_plugins(self, plugins):
         for plugin in reversed(plugins):
-            self._safe_stop(plugin)
+            if plugin.stop is None:
+                continue
+            try:
+                self._threads[plugin.name].submit(plugin.stop).result(PLUGIN_TIMEOUT)
+            except KeyboardInterrupt:
+                raise
+            except BaseException as error:  # noqa: BLE001
+                LOG.warning(
+                    "plugin stop failed %s %s", plugin.name, type(error).__name__
+                )
+        for thread in self._threads.values():
+            thread.close()
+
+    def _start_plugin(self, plugin, stopping):
+        """No limit until a signal arrives, then up to PLUGIN_TIMEOUT more."""
+        call = self._threads[plugin.name].submit(plugin.start)
+        while not call.wait(0.02):
+            if stopping():
+                return call.result(PLUGIN_TIMEOUT)
+        return call.result(0)
 
     def start(self, stop=None):
+        """Start in order. Once stop() is true, undo the finished starts instead."""
+        stopping = stop or (lambda: False)
         for index, plugin in enumerate(self.plugins):
-            if stop is not None and stop():
+            if stopping():
                 self._stop_plugins(self.plugins[:index])
                 return False
-            if plugin.start is not None:
-                try:
-                    _call_bounded(plugin.start, abort=stop)
-                except _Aborted:
-                    self._stop_plugins(self.plugins[:index])
+            if plugin.start is None:
+                continue
+            try:
+                self._start_plugin(plugin, stopping)
+            except KeyboardInterrupt:
+                self._stop_plugins(self.plugins[:index])
+                raise
+            except BaseException as error:  # noqa: BLE001
+                shutdown = stopping()
+                if shutdown:
+                    LOG.warning(
+                        "plugin start failed %s %s", plugin.name, type(error).__name__
+                    )
+                self._stop_plugins(self.plugins[:index])
+                if shutdown:
                     return False
-                except KeyboardInterrupt:
-                    self._stop_plugins(self.plugins[:index])
-                    raise
-                except BaseException:  # noqa: BLE001
-                    self._stop_plugins(self.plugins[:index])
-                    raise ValueError("plugins.start") from None
-            if stop is not None and stop():
-                self._stop_plugins(self.plugins[: index + 1])
-                return False
-        self._started = True
+                raise ValueError("plugins.start") from None
+        if stopping():
+            self._stop_plugins(self.plugins)
+            return False
         return True
 
     def stop(self):
         self._stop_plugins(self.plugins)
-        self._started = False
+
+    def _call(self, fn):
+        """Run a plugin function for an MCP request within the time limit.
+
+        A timed-out call keeps its thread and can overlap with later calls.
+        SystemExit and the like must not reach the event loop.
+        """
+        timeout = PLUGIN_TIMEOUT
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline - time.monotonic())
+            if timeout <= 0:
+                raise CallTimeout()
+        call = _Call(fn)
+        threading.Thread(target=call.run, daemon=True).start()
+        try:
+            return call.result(timeout)
+        except (KeyboardInterrupt, Exception):
+            raise
+        except BaseException:  # noqa: BLE001
+            raise ValueError() from None
 
     def check(self, agent, text):
         if not text.strip() or "\0" in text:
             raise Refuse(self.cfg.msg["invalid"])
         check_secrets(self.cfg, text)
         for check in self.checks:
-            try:
-                refusal = _call_bounded(lambda check=check: check(agent, text))
-            except KeyboardInterrupt:
-                raise
-            except Exception:
-                raise
-            except BaseException:  # noqa: BLE001
-                raise ValueError() from None
+            refusal = self._call(lambda check=check: check(agent, text))
             if refusal is not None:
                 if not isinstance(refusal, str):
                     raise ValueError()
                 raise Refuse(refusal)
+
+    def answer(self, source, key, answer):
+        try:
+            self._call(lambda: source.answer(key, answer))
+        except CallTimeout:
+            # The source may have stored the answer, or may still do so.
+            raise Refuse(self.cfg.msg["unconfirmed"]) from None
 
     def questions(self, issues, only=None):
         for prefix, source in self.sources.items():
@@ -431,7 +550,7 @@ class Extensions:
                 continue
             try:
                 items = {}
-                for q in source.questions():
+                for q in self._call(lambda source=source: list(source.questions())):
                     if (
                         not isinstance(q, Question)
                         or not q.id.startswith(prefix)

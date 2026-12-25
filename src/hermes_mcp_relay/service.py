@@ -202,7 +202,7 @@ class Service:
                             raise Refuse(self.msg["source"])
                         if not any(q["id"] == key for q in questions):
                             raise Refuse(self.msg["reply"])
-                        source.answer(key, answer)
+                        self.extensions.answer(source, key, answer)
                     except Refuse:
                         raise
                     except Exception:  # noqa: BLE001

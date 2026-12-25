@@ -9,6 +9,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -83,8 +84,9 @@ def alive(lock):
 
 
 class Lane:
-    def __init__(self, cfg, ledger):
+    def __init__(self, cfg, ledger, stop_event=None):
         self.cfg = cfg
+        self.stop_event = stop_event or threading.Event()
         self.ledger = ledger
         self.work = ledger.root / "runs"
         self.work.mkdir(mode=0o700, exist_ok=True)
@@ -157,7 +159,7 @@ class Lane:
         cwd = row["cwd"]
         if not cwd or not Path(cwd).is_dir():
             cwd = profiles.workdir(directory) if not reason else Path.home()
-        if not self.ledger.start(row, cwd):
+        if not self.ledger.start(row, cwd, self.stop_event):
             return
         if not reason:
             try:
@@ -224,6 +226,8 @@ class Lane:
         busy = {agent for _, agent in self.jobs.values()}
         busy |= {r["agent"] for r in rows if r["status"] == "running"}
         for row in rows:
+            if self.stop_event.is_set():
+                return
             try:
                 if row["status"] == "running":
                     if row["id"] not in self.jobs:
