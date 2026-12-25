@@ -1,4 +1,4 @@
-"""Two independent delivery protocols. Never forward a POST on redirect."""
+"""Built-in notification destination plugins. Never forward a POST on redirect."""
 
 import base64
 import hmac
@@ -9,6 +9,21 @@ import re
 import time
 from contextlib import closing
 from urllib.parse import urlsplit
+
+from .plugins import Destination, Notice, Plugin
+
+__all__ = [
+    "Destination",
+    "Notice",
+    "Plugin",
+    "apps_script",
+    "endpoint",
+    "request",
+    "secret",
+    "send_apps_script",
+    "send_webhook",
+    "webhook",
+]
 
 SCRIPT = "script.google.com"
 CONTENT = "script.googleusercontent.com"
@@ -24,7 +39,7 @@ def request(host, method, target, body=None):
         return r.status, r.getheader("Location"), r.read(4097)
 
 
-def apps_script(url, key, identifier, event, once):
+def send_apps_script(url, key, identifier, event, once):
     if (
         not URL.fullmatch(url)
         or not key
@@ -106,24 +121,10 @@ def endpoint(url):
         raise ValueError("NOTIFY_URL") from None
 
 
-def destination(method, values):
-    url, key = values.get("NOTIFY_URL", ""), values.get("NOTIFY_KEY", "")
-    if method == "none" or not url:
-        return method, "", ""
-    if method == "webhook":
-        endpoint(url)
-        secret(key)
-    elif not URL.fullmatch(url) or not key:
-        raise ValueError("NOTIFY_URL / NOTIFY_KEY")
-    return method, url, key
-
-
-def send(method, url, key, item, event, once):
-    if method == "apps_script":
-        return apps_script(url, key, item, event, once)
+def send_webhook(url, key, identifier, event, once):
     u = endpoint(url)
     data = json.dumps(
-        {"id": item, "event": event, "once": once}, separators=(",", ":")
+        {"id": identifier, "event": event, "once": once}, separators=(",", ":")
     ).encode()
     ts = str(int(time.time()))
     signed = f"{once}.{ts}.".encode() + data
@@ -151,3 +152,60 @@ def send(method, url, key, item, event, once):
     if status in (408, 429) or 500 <= status < 600:
         return "network"
     return "rejected"
+
+
+class _AppsScript:
+    give_up_after = 5 * 3600
+
+    def __init__(self, ctx):
+        self._ctx = ctx
+
+    def target(self):
+        url = self._ctx.secret("NOTIFY_URL")
+        if not url:
+            return None
+        if not URL.fullmatch(url):
+            raise ValueError("NOTIFY_URL")
+        if not self._ctx.secret("NOTIFY_KEY"):
+            raise ValueError("NOTIFY_KEY")
+        return url
+
+    def send(self, notice):
+        url = self._ctx.secret("NOTIFY_URL")
+        key = self._ctx.secret("NOTIFY_KEY")
+        if not url:
+            return "paused"
+        return send_apps_script(url, key, notice.id, notice.event, notice.once)
+
+
+class _Webhook:
+    give_up_after = 24 * 3600
+
+    def __init__(self, ctx):
+        self._ctx = ctx
+
+    def target(self):
+        url = self._ctx.secret("NOTIFY_URL")
+        if not url:
+            return None
+        endpoint(url)
+        secret(self._ctx.secret("NOTIFY_KEY"))
+        return url
+
+    def send(self, notice):
+        url = self._ctx.secret("NOTIFY_URL")
+        key = self._ctx.secret("NOTIFY_KEY")
+        if not url:
+            return "paused"
+        try:
+            return send_webhook(url, key, notice.id, notice.event, notice.once)
+        except ValueError:
+            return "format"
+
+
+def apps_script(ctx):
+    return Plugin(name="apps_script", destinations=[_AppsScript(ctx)])
+
+
+def webhook(ctx):
+    return Plugin(name="webhook", destinations=[_Webhook(ctx)])

@@ -61,15 +61,22 @@ def setup(home, hook=None, timeout=60):
         port = sock.getsockname()[1]
     path = home / "config.toml"
     config.init(path)
-    method = "webhook" if hook else "none"
+    plugins = (
+        """
+[[plugins]]
+use = "hermes_mcp_relay.destinations:webhook"
+secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+"""
+        if hook
+        else ""
+    )
     path.write_text(f"""
 [server]
 port={port}
 [agents]
 allow=["default"]
 turn_timeout_minutes={timeout}
-[notify]
-method="{method}"
+{plugins}
 """)
     env = home / "secrets.env"
     raw = os.urandom(32)
@@ -1862,8 +1869,9 @@ port = {port}
 [agents]
 allow = []
 
-[notify]
-method = "webhook"
+[[plugins]]
+use = "hermes_mcp_relay.destinations:webhook"
+secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
 
 [log]
 file = {json.dumps(str(log))}

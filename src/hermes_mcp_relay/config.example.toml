@@ -22,12 +22,17 @@ agents = []
 [checks]
 secrets = true
 
-[notify]
-method = "none"
-
 [log]
 file = ""  # Optional rotating log file
 
+# [[plugins]]
+# use = "hermes_mcp_relay.destinations:webhook"
+# secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+#
+# [[plugins]]
+# use = "hermes_mcp_relay.destinations:apps_script"
+# secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+#
 # [[plugins]]
 # use = "module:factory"
 # secrets = ["EXAMPLE_TOKEN"]

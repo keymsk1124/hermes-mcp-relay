@@ -12,7 +12,7 @@ from string import Formatter
 
 import pytest
 
-from hermes_mcp_relay import cli, config, delivery, lane, notify
+from hermes_mcp_relay import cli, config, destinations, lane, notify
 from hermes_mcp_relay.ledger import Ledger
 from hermes_mcp_relay.messages import EN, JA, Refuse
 from hermes_mcp_relay.plugins import Extensions, Plugin, Question
@@ -37,7 +37,7 @@ def test_messages():
         ('[server]\npublic_url="https://localhost/mcp"', "server.public_url"),
         ('[checks]\nsecrets="false"', "checks.secrets"),
         ("[hermes]\ncmd=1", "hermes.cmd"),
-        ('[notify]\nmethod="unknown"', "notify.method"),
+        ('[notify]\nmethod="webhook"', "notify"),
         ("[inbox]\nplugins=[]", "inbox"),
         ("[checks]\nplugins=[]", "checks.plugins"),
         ('[server]\nname=""', "server.name"),
@@ -742,7 +742,9 @@ def test_migrate_v0_ledger(isolated):
 
 
 def test_identifier_lengths(monkeypatch):
-    monkeypatch.setattr(delivery, "request", lambda *args: (200, None, b'{"ok":true}'))
+    monkeypatch.setattr(
+        destinations, "request", lambda *args: (200, None, b'{"ok":true}')
+    )
     url = "https://script.google.com/macros/s/demo/exec"
     once = "0" * 32
     for identifier in (
@@ -751,7 +753,10 @@ def test_identifier_lengths(monkeypatch):
         "t_" + "a" * 32,
         "job-123456abcdef",
     ):
-        assert delivery.apps_script(url, "key", identifier, "done", once) == "sent"
+        assert (
+            destinations.send_apps_script(url, "key", identifier, "done", once)
+            == "sent"
+        )
     for identifier in (
         "t_12345",
         "t_" + "a" * 33,
@@ -759,7 +764,10 @@ def test_identifier_lengths(monkeypatch):
         "t_xyz123",
         "job-123456abcde",
     ):
-        assert delivery.apps_script(url, "key", identifier, "done", once) == "format"
+        assert (
+            destinations.send_apps_script(url, "key", identifier, "done", once)
+            == "format"
+        )
     script = (Path(__file__).parents[1] / "examples/apps-script/notify.gs").read_text()
     assert "t_[a-f0-9]{6,32}" in script
 

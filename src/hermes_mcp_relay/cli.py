@@ -11,12 +11,12 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config, delivery
+from . import config
 from .lane import Lane
 from .ledger import Ledger
 from .messages import EN
 from .notify import Notifier
-from .plugins import Extensions
+from .plugins import Extensions, safe_error
 from .service import Service
 
 LOG = logging.getLogger(f"{__package__}.cli")
@@ -172,7 +172,9 @@ def serve(cfg, path, key, extensions, root):
                         started = extensions.start(stop=shutdown.is_set)
                     if started and not shutdown.is_set():
                         lane = Lane(cfg, ledger, shutdown)
-                        notify = Notifier(cfg, path, ledger)
+                        notify = Notifier(
+                            cfg, path, ledger, extensions, stop_event=shutdown
+                        )
                         background = Background(shutdown)
                         notify.tick(time.time(), baseline_only=True)
                         LOG.info(
@@ -225,9 +227,6 @@ def main():
         setup_logging(cfg, use_file=args.command == "serve")
         field = "secrets.env"
         values, _ = config.credentials(env, cfg.secret_names())
-        delivery.destination(cfg.notify.method, values)
-        if cfg.notify.method != "none" and not values.get("NOTIFY_URL"):
-            LOG.warning("%s", msg["paused"])
         if not cfg.agents.allow:
             LOG.warning("%s", msg["disabled"])
         field = "hermes.command"
@@ -250,6 +249,26 @@ def main():
             raise ValueError(field)
         extensions = Extensions(cfg, path=path, root=root)
         msg = cfg.msg
+        paused = False
+        for destination in extensions.destinations.values():
+            try:
+                target = destination.target()
+            except ValueError as error:
+                key = safe_error(
+                    str(error),
+                    path,
+                    cfg.secret_names(),
+                    fallback="plugins.destinations",
+                )
+                raise ValueError(key) from None
+            except Exception:  # noqa: BLE001
+                raise ValueError("plugins.destinations") from None
+            if target is not None and not isinstance(target, str):
+                raise ValueError("plugins.destinations")
+            if target is None:
+                paused = True
+        if paused:
+            LOG.warning("%s", msg["paused"])
         if args.command == "check":
             for name in cfg.secret_names():
                 if not values.get(name):

@@ -48,6 +48,20 @@ class TextCheck(Protocol):
 
 
 @dataclass(frozen=True)
+class Notice:
+    id: str
+    event: str
+    once: str
+
+
+class Destination(Protocol):
+    give_up_after: float
+
+    def target(self) -> str | None: ...
+    def send(self, notice: Notice) -> str: ...
+
+
+@dataclass(frozen=True)
 class Question:
     id: str
     title: str
@@ -76,7 +90,7 @@ class Plugin:
     checks: Sequence[TextCheck] = ()
     inboxes: Sequence[Inbox] = ()
     turns: object | None = None
-    destinations: Sequence[object] = ()
+    destinations: Sequence[Destination] = ()
     workers: Sequence[Worker] = ()
     start: Callable[[], None] | None = None
     stop: Callable[[], None] | None = None
@@ -289,17 +303,21 @@ def _apply_schema(db, plugin):
             raise ValueError("plugins.schema")
 
 
-def _create_error(text, path, names):
+def safe_error(text, path, names, fallback="plugins.settings"):
     """The setting to report for a factory's ValueError, never a secret value."""
     if not PLUGIN_KEY.fullmatch(text):
-        return "plugins.settings"
+        return fallback
     try:
         values, _ = config.credentials(path.with_name("secrets.env"), names)
     except (OSError, ValueError):
-        return "plugins.settings"
+        return fallback
     if any(value.strip() and value.strip() in text for value in values.values()):
-        return "plugins.settings"
+        return fallback
     return text
+
+
+def _create_error(text, path, names):
+    return safe_error(text, path, names)
 
 
 class Extensions:
@@ -308,6 +326,7 @@ class Extensions:
         self.plugins: list[Plugin] = []
         self.checks: list[TextCheck] = []
         self.sources: dict[str, Inbox] = {}
+        self.destinations: dict[str, Destination] = {}
         self.contexts: list[Context] = []
         path = path or Path.home() / ".config/hermes-mcp-relay/config.toml"
         root = root or Path.home() / ".local/state/hermes-mcp-relay"
@@ -337,6 +356,13 @@ class Extensions:
                 plugin.name
             ):
                 raise ValueError("plugins.name")
+            if plugin.destinations:
+                if not isinstance(plugin.destinations, Sequence) or isinstance(
+                    plugin.destinations, (str, bytes)
+                ):
+                    raise ValueError("plugins.destinations")
+                if len(plugin.destinations) > 1 or plugin.name in self.destinations:
+                    raise ValueError("plugins.destinations")
             if any(
                 plugin.name == old
                 or plugin.name.startswith(old + "_")
@@ -376,6 +402,8 @@ class Extensions:
                 _signature(answer, "", "", key="plugins.inboxes")
                 self.sources[prefix] = inbox
             self.plugins.append(plugin)
+            for destination in plugin.destinations:
+                self.destinations[plugin.name] = destination
             self._threads[plugin.name] = _PluginThread()
             self.contexts.append(context)
         cfg.override_messages(overrides)
@@ -401,8 +429,25 @@ class Extensions:
             raise ValueError("plugins.tools")
         if plugin.turns is not None:
             raise ValueError("plugins.turns")
-        if plugin.destinations:
-            raise ValueError("plugins.destinations")
+        for destination in plugin.destinations:
+            if not callable(getattr(destination, "target", None)) or not callable(
+                getattr(destination, "send", None)
+            ):
+                raise ValueError("plugins.destinations")  # noqa: TRY004
+            value = getattr(destination, "give_up_after", None)
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError("plugins.destinations")
+            _signature(destination.target, key="plugins.destinations")
+            _signature(
+                destination.send,
+                Notice("", "", ""),
+                key="plugins.destinations",
+            )
         if not isinstance(plugin.messages, Mapping):
             raise ValueError("plugins.messages")  # noqa: TRY004
         for worker in plugin.workers:
