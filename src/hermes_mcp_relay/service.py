@@ -15,6 +15,8 @@ class Service:
         self.cfg = cfg
         self.ledger = ledger
         self.extensions = extensions
+        # Tasks with a live process, which can outlast a cancelled task's status.
+        self.occupied = list
 
     @property
     def msg(self):
@@ -23,6 +25,8 @@ class Service:
     def agents(self):
         agents = []
         names, attention = profiles.names(self.cfg)
+        occupied = self.occupied()
+        marks = ",".join("?" * len(occupied))
         with self.ledger.connect() as db:
             for agent in names:
                 last = db.execute(
@@ -30,8 +34,9 @@ class Service:
                     (agent,),
                 ).fetchone()
                 busy = db.execute(
-                    "select 1 from tasks where agent=? and hidden=0 and status='running'",
-                    (agent,),
+                    f"""select 1 from tasks where agent=? and hidden=0
+                        and (status='running' or id in ({marks}))""",
+                    (agent, *occupied),
                 ).fetchone()
                 info = {
                     "id": agent,
