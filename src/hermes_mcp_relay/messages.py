@@ -97,3 +97,7 @@ CATALOG = {"en": EN, "ja": JA}
 
 class Refuse(Exception):
     """A safe message to return to the caller."""
+
+    # The result kind in the audit log. The relay replaces it with the exception
+    # type when an unexpected failure is behind the refusal.
+    audit_kind = "error"

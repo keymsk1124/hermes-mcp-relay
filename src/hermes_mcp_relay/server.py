@@ -41,50 +41,17 @@ def app(service, key):
         set(tools.BUILTIN_TOOL_NAMES) if service.cfg.tools.builtin else set()
     )
 
-    def resolve_id(value, *, trusted=False):
-        if tools.fixed_id(value):
-            return value
-        safe = tools.safe_identifier(value)
-        if not safe:
-            return None
-        if trusted:
-            return safe
-        try:
-            with service.ledger.connect() as db:
-                found = db.execute(
-                    "select 1 from tasks where id=? limit 1", (value,)
-                ).fetchone()
-        except Exception:  # noqa: BLE001
-            found = None
-        if found:
-            return value
-        if service.extensions.inboxes.matches(value):
-            try:
-                if any(
-                    item["id"] == value
-                    for item in service.extensions.questions({}, value)
-                ):
-                    return value
-            except Exception:  # noqa: BLE001
-                return None
-        return None
-
     class Server(FastMCP):
         async def call_tool(self, name, arguments):
             token = tools.begin_audit()
+            tool = self._tool_manager.get_tool(name)
+            display = tool.name if tool else "?"
+            kind = "invalid"
+            result = {}
             try:
-                tool = self._tool_manager.get_tool(name)
-                display = tool.name if tool is not None else "?"
-                arg_id = (
-                    resolve_id(arguments.get("id"))
-                    if isinstance(arguments, dict)
-                    else None
-                )
                 if not tool or not isinstance(arguments, dict):
-                    tools.audit(display, "invalid", arg_id)
                     raise ValueError(msg["invalid"])
                 if set(arguments) - tool.parameters["properties"].keys():
-                    tools.audit(display, "invalid", arg_id)
                     raise ValueError(msg["unknown"])
                 if display in builtin_names and display in ("reply", "get_result"):
                     item = arguments.get("id")
@@ -92,7 +59,6 @@ def app(service, key):
                         tools.fixed_id(item)
                         or item.startswith(tuple(service.extensions.sources))
                     ):
-                        tools.audit(display, "invalid", arg_id)
                         raise ValueError(msg["invalid"])
                 try:
                     # FastMCP's second parsing pass would turn an agent named
@@ -101,10 +67,8 @@ def app(service, key):
                         arguments, strict=True
                     )
                 except Exception:  # noqa: BLE001
-                    tools.audit(display, "invalid", arg_id)
                     raise ValueError(msg["invalid"]) from None
                 values = args.model_dump_one_level()
-                kind = None
                 try:
                     if display in plugin_tools:
                         result = await service.extensions.call_plugin_tool(
@@ -112,52 +76,34 @@ def app(service, key):
                         )
                     else:
                         result = await tool.fn(**values)
-                except asyncio.CancelledError:
-                    raise
-                except Refuse as exc:
-                    result = {"error": str(exc)}
-                    tools.record_refusal()
-                    kind = "error"
-                except BaseException as exc:  # noqa: BLE001
-                    result = {"error": msg["unavailable"]}
-                    tools.record_exception(exc)
+                    if not isinstance(result, Mapping):
+                        raise TypeError("plugins.tools.result")
+                    converted = tool.fn_metadata.convert_result(dict(result))
+                    kind = tools.final_kind(result)
+                    return converted
+                except asyncio.CancelledError as exc:
+                    # A tool's own CancelledError arrives as another exception.
                     kind = tools.exception_kind(exc)
-                else:
-                    kind = None
-                if not isinstance(result, Mapping):
-                    result = {"error": msg["unavailable"]}
-                    kind = "TypeError"
-                else:
-                    result = dict(result)
-                state = tools.audit_state()
-                if kind is None:
-                    if "error" in result and state is not None and state.exception_kind:
-                        kind = state.exception_kind
-                    else:
-                        kind = tools.result_kind(result)
+                    raise
+                except BaseException as exc:  # noqa: BLE001
+                    kind = tools.exception_kind(exc)
+                    error = str(exc) if isinstance(exc, Refuse) else msg["unavailable"]
+                    result = {"error": error}
                 try:
-                    converted = tool.fn_metadata.convert_result(result)
-                except asyncio.CancelledError:
-                    raise
-                except BaseException as exc:  # noqa: BLE001
-                    result = {"error": msg["unavailable"]}
-                    kind = tools.exception_kind(exc)
-                    try:
-                        converted = tool.fn_metadata.convert_result(result)
-                    except BaseException:  # noqa: BLE001
-                        tools.audit(display, kind, arg_id)
-                        raise ValueError(msg["unavailable"]) from None
-                if "error" not in result:
-                    item = resolve_id(
-                        result.get("id"), trusted=display in builtin_names
-                    )
-                    if item is None:
-                        item = arg_id
-                else:
-                    item = arg_id
-                tools.audit(display, kind, item)
-                return converted
+                    return tool.fn_metadata.convert_result(result)
+                except Exception:  # noqa: BLE001
+                    raise ValueError(msg["unavailable"]) from None
             finally:
+                # Audit from memory only: I/O here would block every request.
+                given = arguments.get("id") if isinstance(arguments, dict) else None
+                item = None
+                if "error" not in result:
+                    item = result.get("id")
+                    if display in builtin_names:
+                        item = tools.safe_identifier(item)
+                    else:
+                        item = tools.known_id(item)
+                tools.audit(display, kind, item or tools.known_id(given))
                 tools.end_audit(token)
 
     mcp = Server(

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal
@@ -29,8 +30,16 @@ JOB_ID = re.compile(r"^job-[a-f0-9]{12}$")
 
 @dataclass
 class AuditState:
-    exception_kind: str | None = None
-    result: Any = field(default=None)
+    """What one MCP tool call has learned for its single audit line.
+
+    The tasks and relay threads of the call share this object.
+    """
+
+    open: bool = True
+    # The kind of the latest failed work, None once later work succeeds.
+    kind: str | None = None
+    errors: list = field(default_factory=list)
+    items: set = field(default_factory=set)
 
 
 _AUDIT = ContextVar("tool_audit", default=None)
@@ -51,7 +60,7 @@ def exception_kind(error):
 
 
 def result_kind(result):
-    if isinstance(result, dict):
+    if isinstance(result, Mapping):
         if "error" in result:
             return "error"
         status = result.get("status")
@@ -65,29 +74,68 @@ def begin_audit():
 
 
 def end_audit(token):
+    # Work the tool left behind must write its own lines from now on.
+    _AUDIT.get().open = False
     _AUDIT.reset(token)
 
 
+def share_audit(work):
+    """Let work belong to the current MCP tool call in a thread of its own."""
+    state = _AUDIT.get()
+
+    def run():
+        _AUDIT.set(state)
+        work()
+
+    return run
+
+
 def audit_state():
-    return _AUDIT.get()
-
-
-def record_exception(error):
+    """The state of the running MCP tool call, or None outside one."""
     state = _AUDIT.get()
-    if state is not None and not isinstance(error, Refuse):
-        state.exception_kind = exception_kind(error)
+    return state if state is not None and state.open else None
 
 
-def record_refusal():
-    state = _AUDIT.get()
+def record_outcome(result, kind=None):
+    """Keep the outcome of one step. False outside an MCP tool call."""
+    state = audit_state()
+    if state is None:
+        return False
+    state.kind = kind
+    if "error" in result:
+        state.errors.append((result, kind))
+    return True
+
+
+def record_items(ids):
+    """Keep item IDs that an inbox has just returned."""
+    state = audit_state()
     if state is not None:
-        state.exception_kind = None
+        state.items.update(ids)
 
 
-def record_result(result):
-    state = _AUDIT.get()
-    if state is not None:
-        state.result = result
+def final_kind(result):
+    """The kind for a tool's final result, given the steps that led to it."""
+    kind = result_kind(result)
+    state = audit_state()
+    if state is None or "error" not in result:
+        return kind
+    for error, recorded in state.errors:
+        # Parallel steps can finish in any order.
+        if error is result:
+            return recorded or kind
+    return state.kind or kind
+
+
+def known_id(*values):
+    """The first value that is safe to log: a fixed form or an ID from an inbox."""
+    state = audit_state()
+    for value in values:
+        if fixed_id(value) or (
+            isinstance(value, str) and state is not None and value in state.items
+        ):
+            return value
+    return None
 
 
 def audit(label, kind, item_id=None):
@@ -105,11 +153,12 @@ def builtin_tools(service):
         try:
             return await asyncio.to_thread(fn, *args)
         except Refuse as exc:
-            record_refusal()
-            return {"error": str(exc)}
+            error, kind = str(exc), exception_kind(exc)
         except Exception as exc:  # noqa: BLE001
-            record_exception(exc)
-            return {"error": msg["unavailable"]}
+            error, kind = msg["unavailable"], exception_kind(exc)
+        result = {"error": error}
+        record_outcome(result, kind)
+        return result
 
     async def list_agents() -> Result:
         """Discover available Hermes agents, their IDs, descriptions, current activity, last request and schedules. Check attention for incomplete profile data."""

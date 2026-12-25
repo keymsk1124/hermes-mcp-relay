@@ -24,7 +24,6 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
-    is_typeddict,
 )
 
 from mcp.server.fastmcp.tools.base import Tool
@@ -34,13 +33,12 @@ from .messages import CATALOG, Refuse
 from .tools import (
     BUILTIN_TOOL_NAMES,
     audit,
-    audit_state,
     exception_kind,
-    fixed_id,
-    record_exception,
-    record_refusal,
-    record_result,
+    known_id,
+    record_items,
+    record_outcome,
     result_kind,
+    share_audit,
 )
 
 LOG = logging.getLogger(__name__)
@@ -113,7 +111,9 @@ class Inboxes:
 
     def questions(self, issues, only=None):
         with self._lock:
-            return list(self._extensions.questions(issues, only))
+            found = list(self._extensions.questions(issues, only))
+        record_items(question["id"] for question in found)
+        return found
 
     def answer(self, key, answer):
         ext = self._extensions
@@ -129,10 +129,17 @@ class Inboxes:
             raise Refuse(ext.cfg.msg["reply"])
         source = ext.sources[prefix]
         with self._lock:
-            ext.check("", answer, secrets=source.checked)
+            try:
+                ext.check("", answer, secrets=source.checked)
+            except Refuse:
+                raise
+            except Exception as error:  # noqa: BLE001
+                refusal = Refuse(ext.cfg.msg["unavailable"])
+                refusal.audit_kind = exception_kind(error)
+                raise refusal from None
             try:
                 issues = {}
-                questions = list(ext.questions(issues, key))
+                questions = self.questions(issues, key)
                 if issues:
                     raise Refuse(ext.cfg.msg["source"])
                 if not any(q["id"] == key for q in questions):
@@ -190,11 +197,15 @@ class CallTimeout(TimeoutError):
     """The relay stopped waiting. The plugin call itself may still be running."""
 
 
-class _AsyncFailure(Exception):
-    """A BaseException that must not escape an asyncio task."""
+class _PluginFailure(Exception):
+    """An error of plugin code that must not act on the relay itself.
+
+    SystemExit and KeyboardInterrupt would end the event loop, CancelledError
+    would pass for a cancelled request and StopIteration cannot enter a future.
+    """
 
     def __init__(self, error):
-        self.audit_kind = type(error).__name__
+        self.audit_kind = exception_kind(error)
         super().__init__(self.audit_kind)
 
 
@@ -222,6 +233,15 @@ class _Call:
         if self._error is not None:
             raise self._error
         return self._value
+
+    def outcome(self):
+        """The finished call's value, or its error as an ordinary exception."""
+        try:
+            return self.result(0)
+        except BaseException as error:
+            if isinstance(error, Exception) and not isinstance(error, StopIteration):
+                raise
+            raise _PluginFailure(error) from None
 
 
 class _PluginThread:
@@ -318,34 +338,22 @@ class Context:
         return self._extensions.cron_items(issues)
 
     async def run(self, label, fn, *args):
-        state = audit_state()
+        kind = None
         try:
             result = await self._extensions.call_plugin_tool(fn, *args)
+            if not isinstance(result, dict):
+                raise TypeError("plugins.tools.result")
         except asyncio.CancelledError:
             raise
         except Refuse as error:
-            if state is not None:
-                record_refusal()
-            else:
-                audit(label, "error")
-            return {"error": str(error)}
+            result, kind = {"error": str(error)}, exception_kind(error)
         except BaseException as error:  # noqa: BLE001
-            if state is not None:
-                record_exception(error)
-            else:
-                audit(label, exception_kind(error))
-            return {"error": self._cfg.msg["unavailable"]}
-        if not isinstance(result, dict):
-            if state is not None:
-                record_exception(TypeError("plugins.tools.result"))
-            else:
-                audit(label, "TypeError")
-            return {"error": self._cfg.msg["unavailable"]}
-        if state is not None:
-            record_result(result)
-        else:
-            item = result.get("id")
-            audit(label, result_kind(result), item if fixed_id(item) else None)
+            result, kind = (
+                {"error": self._cfg.msg["unavailable"]},
+                exception_kind(error),
+            )
+        if not record_outcome(result, kind):
+            audit(label, kind or result_kind(result), known_id(result.get("id")))
         return result
 
     def secret(self, name):
@@ -420,21 +428,10 @@ def _supported_annotation(annotation):
     return False
 
 
-def _mapping_output(annotation):
-    if is_typeddict(annotation):
-        return False
-    if annotation in (dict, Mapping):
-        return True
-    origin = get_origin(annotation)
-    if origin not in (dict, Mapping):
-        return False
+def _allows_error(annotation):
+    """Whether it is dict[str, T] with a T that accepts the text of an error."""
     args = get_args(annotation)
-    if not args:
-        return True
-    if len(args) != 2:
-        return False
-    key, value = args
-    return _accepts_str(key) and _accepts_str(value)
+    return get_origin(annotation) is dict and len(args) == 2 and _accepts_str(args[1])
 
 
 def _validate_tool(fn):
@@ -451,12 +448,15 @@ def _validate_tool(fn):
             raise ValueError("plugins.tools")
     if signature.return_annotation is inspect.Signature.empty:
         raise ValueError("plugins.tools")
-    if not _mapping_output(hints.get("return", signature.return_annotation)):
+    if not _allows_error(hints.get("return", signature.return_annotation)):
         raise ValueError("plugins.tools")
     try:
-        Tool.from_function(fn)
+        metadata = Tool.from_function(fn).fn_metadata
     except Exception:  # noqa: BLE001
         raise ValueError("plugins.tools") from None
+    if metadata.output_schema is None or metadata.wrap_output:
+        # The result, and with it an error, would not reach clients as it is.
+        raise ValueError("plugins.tools")
 
 
 def _schema_objects(db):
@@ -741,7 +741,6 @@ class Extensions:
         """Run a plugin function for an MCP request within the time limit.
 
         A timed-out call keeps its thread and can overlap with later calls.
-        SystemExit and the like must not reach the event loop.
         """
         timeout = PLUGIN_TIMEOUT
         if self.deadline is not None:
@@ -749,13 +748,10 @@ class Extensions:
             if timeout <= 0:
                 raise CallTimeout()
         call = _Call(fn)
-        threading.Thread(target=call.run, daemon=True).start()
-        try:
-            return call.result(timeout)
-        except (KeyboardInterrupt, Exception):
-            raise
-        except BaseException:  # noqa: BLE001
-            raise ValueError() from None
+        threading.Thread(target=share_audit(call.run), daemon=True).start()
+        if not call.wait(timeout):
+            raise CallTimeout()
+        return call.outcome()
 
     def check(self, agent, text, *, secrets=True):
         if not text.strip() or "\0" in text:
@@ -791,6 +787,20 @@ class Extensions:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise CallTimeout()
 
+    async def _finished(self, future):
+        """Wait within the shutdown deadline, or cancel the future.
+
+        The result stays in the future: a CancelledError raised here always
+        means that the caller is being cancelled.
+        """
+        try:
+            while not future.done():
+                self._check_deadline()
+                await asyncio.wait((future,), timeout=0.05)
+        finally:
+            if not future.done():
+                future.cancel()
+
     async def run_in_thread(self, fn):
         self._check_deadline()
         call = _Call(fn)
@@ -810,19 +820,9 @@ class Extensions:
                 # The event loop closed after the caller stopped waiting.
                 pass
 
-        threading.Thread(target=work, daemon=True).start()
-        try:
-            while not future.done():
-                self._check_deadline()
-                await asyncio.wait((future,), timeout=0.05)
-            try:
-                return call.result(0)
-            except StopIteration as error:
-                raise _AsyncFailure(error) from None
-        except BaseException:
-            if not future.done():
-                future.cancel()
-            raise
+        threading.Thread(target=share_audit(work), daemon=True).start()
+        await self._finished(future)
+        return call.outcome()
 
     async def call_plugin_tool(self, fn, *args, **kwargs):
         if inspect.iscoroutinefunction(fn):
@@ -834,22 +834,13 @@ class Extensions:
                 except (Refuse, asyncio.CancelledError):
                     raise
                 except BaseException as error:  # noqa: BLE001
-                    raise _AsyncFailure(error) from None
+                    raise _PluginFailure(error) from None
 
             task = asyncio.create_task(invoke())
-            try:
-                while not task.done():
-                    self._check_deadline()
-                    await asyncio.wait((task,), timeout=0.05)
-                return await task
-            except asyncio.CancelledError:
-                if not task.done():
-                    task.cancel()
-                raise
-            except BaseException:
-                if not task.done():
-                    task.cancel()
-                raise
+            await self._finished(task)
+            if task.cancelled():
+                raise _PluginFailure(asyncio.CancelledError())
+            return task.result()
         return await self.run_in_thread(lambda: fn(*args, **kwargs))
 
     def questions(self, issues, only=None):

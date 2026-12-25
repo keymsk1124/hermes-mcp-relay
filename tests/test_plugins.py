@@ -9,14 +9,17 @@ import textwrap
 import threading
 import time
 from contextlib import closing
+from typing import Any
 
 import pytest
 import uvicorn
+from mcp.server.fastmcp import FastMCP
 
 from hermes_mcp_relay import cli, config, lane, notify, plugins, profiles, tools
 from hermes_mcp_relay.ledger import SCHEMA_VERSION, Ledger
 from hermes_mcp_relay.messages import EN, Refuse
 from hermes_mcp_relay.plugins import Extensions, Plugin, Question, Worker
+from hermes_mcp_relay.server import app
 from hermes_mcp_relay.service import Service
 
 
@@ -1847,7 +1850,7 @@ def test_malformed_plugin_is_cli_config_error(isolated, monkeypatch):
 
 
 def sample_tool(name):
-    def tool(value: str = "") -> dict:
+    def tool(value: str = "") -> dict[str, Any]:
         """Sample tool."""
         return {"value": value}
 
@@ -2155,7 +2158,7 @@ def test_builtin_safe_records_exception_type():
         token = tools.begin_audit()
         try:
             assert await list_agents() == {"error": EN["unavailable"]}
-            assert tools.audit_state().exception_kind == "OperationalError"
+            assert tools.audit_state().kind == "OperationalError"
         finally:
             tools.end_audit(token)
 
@@ -2166,6 +2169,14 @@ def test_builtin_safe_records_exception_type():
     "body",
     [
         "def bad(value: str) -> str:\n    return value",
+        "def bad() -> dict:\n    return {}",
+        "def bad() -> dict[Any, Any]:\n    return {}",
+        "def bad() -> dict[str, int]:\n    return {}",
+        "def bad() -> dict[str, Any] | None:\n    return {}",
+        "def bad() -> Any:\n    return {}",
+        "from typing import Dict\ndef bad() -> Dict[str, Any]:\n    return {}",
+        "from typing import Mapping\ndef bad() -> Mapping[str, Any]:\n    return {}",
+        "from collections.abc import Mapping\ndef bad() -> Mapping:\n    return {}",
         "def bad() -> list[dict]:\n    return []",
         (
             "from typing import TypedDict\n"
@@ -2277,3 +2288,213 @@ def test_check_rejects_invalid_tool_definition(isolated, monkeypatch):
     assert "plugins.tools" in result.stderr
     assert "Traceback" not in result.stderr
     assert before == after
+
+
+@pytest.fixture
+def call_tool(isolated, monkeypatch, caplog):
+    """Call tools of the given plugins as MCP does and read the audit lines."""
+    monkeypatch.setattr(FastMCP, "streamable_http_app", lambda self: self)
+    caplog.set_level("INFO", logger="hermes_mcp_relay.tools")
+
+    class Caller:
+        def load(self, *items):
+            self.extensions = make_extensions(isolated, monkeypatch, *items)
+            self.ctx = self.extensions.contexts[0]
+            root = isolated / "state"
+            root.mkdir(mode=0o700)
+            service = Service(self.extensions.cfg, Ledger(root), self.extensions)
+            self.server = app(service, "key").inner
+
+        async def __call__(self, name, **arguments):
+            return (await self.server.call_tool(name, arguments))[1]
+
+        @property
+        def lines(self):
+            return [
+                record.getMessage()
+                for record in caplog.records
+                if record.name == "hermes_mcp_relay.tools"
+            ]
+
+    return Caller()
+
+
+def test_plugin_tool_refusal_has_one_shape(call_tool):
+    def refuse_any() -> dict[str, Any]:
+        raise Refuse("why")
+
+    def refuse_str() -> dict[str, str]:
+        raise Refuse("why")
+
+    call_tool.load(Plugin(name="sample_shape", tools=[refuse_any, refuse_str]))
+    for name in ("refuse_any", "refuse_str"):
+        assert asyncio.run(call_tool(name)) == {"error": "why"}
+
+
+def test_audit_kind_belongs_to_the_final_result(call_tool):
+    def ok():
+        return {"status": "done"}
+
+    def crash():
+        raise ZeroDivisionError()
+
+    def refuse():
+        raise Refuse("no")
+
+    async def recovered() -> dict[str, Any]:
+        await call_tool.ctx.run("crash", crash)
+        await call_tool.ctx.run("ok", ok)
+        return {"error": "own error"}
+
+    async def refused_later() -> dict[str, Any]:
+        await call_tool.ctx.run("crash", crash)
+        result = await call_tool.ctx.run("refuse", refuse)
+        return {"error": result["error"]}
+
+    async def copied() -> dict[str, Any]:
+        result = await call_tool.ctx.run("crash", crash)
+        return {"error": result["error"]}
+
+    async def first_of_two() -> dict[str, Any]:
+        first = await call_tool.ctx.run("crash", crash)
+        await call_tool.ctx.run("ok", ok)
+        return first
+
+    async def refused_first() -> dict[str, Any]:
+        first = await call_tool.ctx.run("refuse", refuse)
+        await call_tool.ctx.run("crash", crash)
+        return first
+
+    names = [recovered, refused_later, copied, first_of_two, refused_first]
+    call_tool.load(Plugin(name="sample_final", tools=names))
+    for fn in names:
+        assert "error" in asyncio.run(call_tool(fn.__name__))
+    assert call_tool.lines == [
+        "tool recovered error -",
+        "tool refused_later error -",
+        "tool copied ZeroDivisionError -",
+        "tool first_of_two ZeroDivisionError -",
+        "tool refused_first error -",
+    ]
+
+
+def test_work_left_behind_writes_its_own_audit_line(call_tool):
+    tasks = []
+
+    async def later() -> dict[str, Any]:
+        released = asyncio.Event()
+
+        async def work():
+            await released.wait()
+            return await call_tool.ctx.run("left_behind", lambda: {"status": "sent"})
+
+        async def slow():
+            await released.wait()
+            return {"status": "late"}
+
+        tasks.append(asyncio.create_task(work()))
+        tasks.append(asyncio.create_task(call_tool.ctx.run("still_running", slow)))
+        await asyncio.sleep(0)
+        tasks.append(released)
+        return {"status": "done"}
+
+    call_tool.load(Plugin(name="sample_later", tools=[later]))
+
+    async def scenario():
+        assert await call_tool("later") == {"status": "done"}
+        assert call_tool.lines == ["tool later done -"]
+        tasks.pop().set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(scenario())
+    assert call_tool.lines[0] == "tool later done -"
+    assert sorted(call_tool.lines[1:]) == [
+        "tool left_behind sent -",
+        "tool still_running late -",
+    ]
+
+
+def test_ctx_run_in_a_synchronous_tool_writes_one_line(call_tool):
+    def crash():
+        raise ZeroDivisionError()
+
+    def nested() -> dict[str, Any]:
+        return asyncio.run(call_tool.ctx.run("inner", crash))
+
+    call_tool.load(Plugin(name="sample_nested", tools=[nested]))
+    assert asyncio.run(call_tool("nested")) == {"error": EN["unavailable"]}
+    assert call_tool.lines == ["tool nested ZeroDivisionError -"]
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_cancelled_tool_call_propagates_and_is_audited(call_tool, sync):
+    started = threading.Event()
+    release = threading.Event()
+
+    async def wait() -> dict[str, Any]:
+        started.set()
+        await asyncio.sleep(10)
+
+    def wait_sync() -> dict[str, Any]:
+        started.set()
+        release.wait(10)
+
+    fn = wait_sync if sync else wait
+    call_tool.load(Plugin(name="sample_wait", tools=[fn]))
+
+    async def scenario():
+        task = asyncio.create_task(call_tool(fn.__name__))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+    assert call_tool.lines == [f"tool {fn.__name__} CancelledError -"]
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError, StopIteration, SystemExit, KeyboardInterrupt]
+)
+def test_inbox_answer_with_a_failing_check(call_tool, error):
+    """ctx.inbox.answer treats a raising check like the built-in reply does."""
+    raised = []
+
+    def answer(id: str) -> dict[str, Any]:
+        try:
+            call_tool.ctx.inbox.answer(id, "red")
+        except Refuse as refusal:
+            raised.append(str(refusal))
+            raise
+
+    call_tool.load(
+        Plugin(
+            name="sample_check",
+            tools=[answer],
+            inboxes=[Box("ask-", answer=lambda: raised.append("stored"))],
+            checks=[lambda agent, text: fail(error("private"))],
+        )
+    )
+    assert asyncio.run(call_tool("answer", id="ask-1")) == {"error": EN["unavailable"]}
+    assert raised == [EN["unavailable"]]
+    assert asyncio.run(call_tool("reply", id="ask-1", answer="red")) == {
+        "error": EN["unavailable"]
+    }
+    assert raised == [EN["unavailable"]]
+
+    async def submit():
+        async with asyncio.timeout(5):
+            return await call_tool(
+                "submit_task", title="title", body="body", request_id="r-1"
+            )
+
+    assert asyncio.run(submit()) == {"error": EN["unavailable"]}
+    assert call_tool.lines == [
+        f"tool answer {error.__name__} -",
+        f"tool reply {error.__name__} -",
+        f"tool submit_task {error.__name__} -",
+    ]

@@ -1761,12 +1761,16 @@ def test_stop_limit_for_hanging_inboxes(isolated):
     asyncio.run(scenario())
 
 
-def test_inbox_systemexit_does_not_stop_relay(isolated):
+@pytest.mark.parametrize(
+    "error", ["SystemExit", "KeyboardInterrupt", "asyncio.CancelledError"]
+)
+def test_inbox_systemexit_does_not_stop_relay(isolated, error):
     async def scenario():
         path, url, key, _ = setup(isolated)
         (isolated / "sample_exit_inbox.py").write_text(
             textwrap.dedent(
                 """
+                import asyncio
                 from hermes_mcp_relay.plugins import Plugin, Question
 
                 class Bad:
@@ -1792,7 +1796,7 @@ def test_inbox_systemexit_does_not_stop_relay(isolated):
                 def create(ctx):
                     return Plugin(name="sample_exit_inbox", inboxes=[Bad(), Ask()])
                 """
-            )
+            ).replace("SystemExit", error)
         )
         path.write_text(
             path.read_text() + '\n[[plugins]]\nuse = "sample_exit_inbox:create"\n'
@@ -2596,8 +2600,19 @@ def test_audit_log_redacts_user_inputs_and_unknown_tools(isolated):
                         \"\"\"Echo an ID.\"\"\"
                         return {"id": id, "status": "done"}
 
+                    def echo_open(id: str) -> dict[str, Any]:
+                        \"\"\"Echo an ID after reading the inbox.\"\"\"
+                        ctx.inbox.questions({}, id)
+                        return {"id": id, "status": "done"}
+
+                    async def run_open(id: str) -> dict[str, Any]:
+                        \"\"\"Read the inbox through ctx.run.\"\"\"
+                        return await ctx.run("read", echo_open, id)
+
                     return Plugin(
-                        name="sample_echo", tools=[echo_id], inboxes=[Box()]
+                        name="sample_echo",
+                        tools=[echo_id, echo_open, run_open],
+                        inboxes=[Box()],
                     )
                 """
             )
@@ -2629,13 +2644,18 @@ use = "sample_echo:create"
                 "id": fixed,
                 "status": "done",
             }
-            assert await call(session, "echo_id", id="ask-1") == {
+            for tool in ("echo_id", "echo_open", "run_open"):
+                for value in ("ask-1", "ask-ghp_SECRET_1234567890"):
+                    assert await call(session, tool, id=value) == {
+                        "id": value,
+                        "status": "done",
+                    }
+            for value in ("t_SECRET-task_1234", "job-SECRET-job_1234"):
+                await call(session, "echo_id", id=value)
+            assert (await call(session, "get_result", id="ask-1"))["body"] == "body"
+            assert await call(session, "reply", id="ask-1", answer="x") == {
                 "id": "ask-1",
-                "status": "done",
-            }
-            assert await call(session, "echo_id", id="ask-ghp_SECRET_1234567890") == {
-                "id": "ask-ghp_SECRET_1234567890",
-                "status": "done",
+                "status": "saved",
             }
         text = log.read_text()
         lines = [line for line in text.splitlines() if line.startswith("tool ")]
@@ -2644,14 +2664,24 @@ use = "sample_echo:create"
             "tool ? invalid -",
             "tool echo_id done -",
             f"tool echo_id done {fixed}",
-            "tool echo_id done ask-1",
             "tool echo_id done -",
+            "tool echo_id done -",
+            "tool echo_open done ask-1",
+            "tool echo_open done -",
+            "tool run_open done ask-1",
+            "tool run_open done -",
+            "tool echo_id done -",
+            "tool echo_id done -",
+            "tool get_result needs_reply ask-1",
+            "tool reply saved ask-1",
         ]
         for value in (
             "ghp_ABCDEFGHIJKLMNOP1234567890",
             "sk-live-TOOLNAMESECRET123456",
             "ghp_ECHO_SECRET_1234567890",
             "ask-ghp_SECRET_1234567890",
+            "t_SECRET-task_1234",
+            "job-SECRET-job_1234",
         ):
             assert value not in text
 
@@ -2735,5 +2765,186 @@ file = {json.dumps(str(log))}
             finally:
                 ledger.chmod(0o600)
         assert "tool list_items OperationalError -" in log.read_text()
+
+    asyncio.run(scenario())
+
+
+def test_slow_sources_do_not_block_other_requests(isolated):
+    """The event loop does no I/O for a tool call, not even for its audit line."""
+
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "logs/relay.log"
+        calls = isolated / "questions-calls"
+        (isolated / "sample_slow_inbox.py").write_text(
+            textwrap.dedent(
+                """
+                import time
+                from pathlib import Path
+                from hermes_mcp_relay.plugins import Plugin, Question
+
+                class Box:
+                    prefix = "ask-"
+                    checked = True
+
+                    def __init__(self, calls):
+                        self.calls = calls
+
+                    def note(self, text):
+                        with self.calls.open("a") as out:
+                            print(text, file=out)
+
+                    def questions(self):
+                        self.note("start")
+                        time.sleep(1)
+                        self.note("end")
+                        return [Question("ask-1", "title", "body")]
+
+                    def answer(self, id, answer):
+                        return None
+
+                def create(ctx):
+                    box = Box(Path(ctx.settings["calls"]))
+                    return Plugin(name="sample_slow_inbox", inboxes=[box])
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + f"""
+[log]
+file = {json.dumps(str(log))}
+
+[[plugins]]
+use = "sample_slow_inbox:create"
+[plugins.settings]
+calls = {json.dumps(str(calls))}
+"""
+        )
+
+        async def answers_quickly(http, request):
+            started = time.monotonic()
+            assert (await http.get(url)).status_code == 401
+            assert time.monotonic() - started < 0.5
+            assert not request.done()
+
+        async with (
+            running(path, url, key) as (_, session),
+            httpx.AsyncClient(trust_env=False) as http,
+        ):
+            for tool, params in (
+                ("no_such_tool", {"id": "ask-1"}),
+                ("get_result", {"id": "ask-1", "offset": "0"}),
+                ("get_result", {"id": "ask-1", "extra": True}),
+            ):
+                assert (await session.call_tool(tool, params)).isError
+            assert not calls.exists()
+
+            request = asyncio.create_task(call(session, "get_result", id="ask-1"))
+            await wait_file(calls)
+            await answers_quickly(http, request)
+            assert (await request)["status"] == "needs_reply"
+            assert calls.read_text().split() == ["start", "end"]
+
+            result = await call(session, "reply", id="ask-1", answer="x")
+            assert result == {"id": "ask-1", "status": "done"}
+            assert calls.read_text().split() == ["start", "end"] * 2
+
+            await asyncio.gather(
+                *(call(session, "get_result", id="ask-1") for _ in range(2))
+            )
+            assert calls.read_text().split() == ["start", "end"] * 4
+
+            ledger = isolated / ".local/state/hermes-mcp-relay/ledger.sqlite"
+            with closing(sqlite3.connect(ledger, isolation_level=None)) as db:
+                db.execute("begin exclusive")
+                request = asyncio.create_task(
+                    call(session, "get_result", id="t_" + "a" * 16)
+                )
+                await asyncio.sleep(0.2)
+                await answers_quickly(http, request)
+                db.execute("rollback")
+            assert await request == {"error": EN["result"]}
+        lines = [
+            line for line in log.read_text().splitlines() if line.startswith("tool ")
+        ]
+        assert lines == [
+            "tool ? invalid -",
+            "tool get_result invalid -",
+            "tool get_result invalid -",
+            "tool get_result needs_reply ask-1",
+            "tool reply done ask-1",
+            "tool get_result needs_reply ask-1",
+            "tool get_result needs_reply ask-1",
+            "tool get_result error t_" + "a" * 16,
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_plugin_tool_own_cancellation_is_a_failure(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "logs/relay.log"
+        (isolated / "sample_cancel.py").write_text(
+            textwrap.dedent(
+                """
+                import asyncio
+                from typing import Any
+                from hermes_mcp_relay.plugins import Plugin
+
+                def create(ctx):
+                    def cancelled():
+                        raise asyncio.CancelledError()
+
+                    async def cancelled_child():
+                        child = asyncio.create_task(asyncio.sleep(10))
+                        child.cancel()
+                        return await child
+
+                    async def a_cancel() -> dict[str, Any]:
+                        return await cancelled_child()
+
+                    async def self_cancel() -> dict[str, Any]:
+                        asyncio.current_task().cancel()
+                        await asyncio.sleep(10)
+
+                    def s_cancel() -> dict[str, Any]:
+                        cancelled()
+
+                    async def run_a_cancel() -> dict[str, Any]:
+                        return await ctx.run("child", cancelled_child)
+
+                    async def run_s_cancel() -> dict[str, Any]:
+                        return await ctx.run("child", cancelled)
+
+                    return Plugin(
+                        name="sample_cancel",
+                        tools=[
+                            a_cancel, self_cancel, s_cancel,
+                            run_a_cancel, run_s_cancel,
+                        ],
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + f"""
+[log]
+file = {json.dumps(str(log))}
+
+[[plugins]]
+use = "sample_cancel:create"
+"""
+        )
+        names = ["a_cancel", "self_cancel", "s_cancel", "run_a_cancel", "run_s_cancel"]
+        async with serving(path, url, key):
+            for name in names:
+                assert await post_tool(url, key, name) == {"error": EN["unavailable"]}
+        lines = [
+            line for line in log.read_text().splitlines() if line.startswith("tool ")
+        ]
+        assert lines == [f"tool {name} CancelledError -" for name in names]
 
     asyncio.run(scenario())
