@@ -1188,7 +1188,7 @@ def test_start_finish_hide_update_changed(service):
 
 
 def test_cancelled_running_task_blocks_same_agent(service, isolated):
-    first = service.submit("slow", "long-running", "lane-cancel-1")["id"]
+    first = service.submit("slow", "stubborn", "lane-cancel-1")["id"]
     second = service.submit("quick", "normal", "lane-cancel-2")["id"]
     worker = lane.Lane(service.cfg, service.ledger)
     try:
@@ -1211,8 +1211,14 @@ def test_cancelled_running_task_blocks_same_agent(service, isolated):
                 "select status from tasks where id=?", (first,)
             ).fetchone()[0]
             assert status == "cancelled"
+        # Cancelling interrupts the CLI, which this one ignores until released.
         first_process, _ = worker.jobs[first]
-        first_process.stdin.close()
+        deadline = time.monotonic() + 5
+        while not (isolated / "stopping").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert (isolated / "stopping").exists()
+        assert first_process.poll() is None
+        (isolated / "release").touch()
         deadline = time.monotonic() + 5
         while first_process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -1230,6 +1236,7 @@ def test_cancelled_running_task_blocks_same_agent(service, isolated):
             "default --source",
         ]
     finally:
+        (isolated / "release").touch()
         processes = [process for process, _ in worker.jobs.values()]
         for process in processes:
             if process.poll() is None:
