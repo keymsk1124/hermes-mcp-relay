@@ -48,6 +48,10 @@ The HTTP request body is limited to 65,536 bytes. A task title can contain up to
 
 Tasks move from `queued` to `running`, then `needs_reply`, `done`, `failed` or `cancelled`. Replies queue a new turn. The prompt asks the agent to end questions with a line containing only `[[NEEDS_REPLY]]`. A missing session ID prevents resumption. Detected blocked actions appear above the answer.
 
+Tasks can move to `cancelled` from `queued`, `running` or `needs_reply` only through the ledger API. The standard tools and CLI provide no way to cancel a task. Cancelled tasks are not notified.
+
+Hidden tasks can be managed only through the ledger API; there is no user-facing way to hide a task. Hidden tasks still count toward `agents.max_pending`, and queued hidden tasks are still executed. If a hidden task is running, `list_agents` reports the agent as `idle`. Hidden tasks are omitted from listings, results, replies and notifications.
+
 ## Configuration
 
 See [config.example.toml](config.example.toml). Unknown keys and wrong types are rejected. Restart after changes except for notification settings.
@@ -107,6 +111,8 @@ A zero-argument factory returns a synchronous check `(agent, text) -> str | None
 The relay uses its own SQLite ledger and the Hermes CLI. Each agent handles one relay turn at a time. Different agents can run concurrently. The relay commits the start before launching and never automatically repeats an interrupted turn. Check for partial effects before creating another task. Waiting for cron cannot prevent a new job from starting later.
 
 Request text travels over stdin. The relay passes only the `HOME` and `LANG` environment variables to Hermes, plus `HERMES_HOME` for a custom home. The ledger retains plaintext requests, replies and results. Request IDs are stored as SHA-256 hashes. Hermes may retain conversations or send data to model providers. The secret check is heuristic. Read [SECURITY.md](SECURITY.md) before enabling remote access.
+
+A version 0 ledger is migrated automatically when the relay starts. After migration, do not use the ledger with versions from before this change: an older version would accept a retry with the same `request_id` as a new request.
 
 ## Limitations
 

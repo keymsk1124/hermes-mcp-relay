@@ -132,7 +132,7 @@ class Lane:
                 start_new_session=True,
                 pass_fds=(handle,),
             )
-            self.jobs[key] = process
+            self.jobs[key] = (process, row["agent"])
             try:
                 process.stdin.write(json.dumps(job).encode() + b"\n")
                 process.stdin.flush()
@@ -217,12 +217,13 @@ class Lane:
         path.unlink(missing_ok=True)
 
     def cycle(self):
-        for key, process in list(self.jobs.items()):
+        for key, (process, _) in list(self.jobs.items()):
             if process.poll() is not None:
                 process.stdin.close()
                 del self.jobs[key]
         rows = self.ledger.active()
-        busy = {r["agent"] for r in rows if r["status"] == "running"}
+        busy = {agent for _, agent in self.jobs.values()}
+        busy |= {r["agent"] for r in rows if r["status"] == "running"}
         for row in rows:
             try:
                 if row["status"] == "running":

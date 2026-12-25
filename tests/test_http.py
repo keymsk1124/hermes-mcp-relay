@@ -169,6 +169,8 @@ def test_webhook_conversation(isolated):
                         "get_result", {"id": "t_" + "a" * 16, "offset": "0"}
                     )
                 ).isError
+                assert "error" in await call(session, "get_result", id="t_12345678")
+                assert "error" in await call(session, "get_result", id="t_" + "a" * 32)
                 params = {
                     "title": "color",
                     "body": "choose one",

@@ -466,9 +466,8 @@ def test_ledger_api_rows_changes_and_hide(service):
     assert service.listing("task", prior)["items"] == []
     with pytest.raises(Refuse, match=EN["result"]):
         service.result(first)
-    assert service.agents()["agents"][0]["last_request"] is None or (
-        service.agents()["agents"][0]["last_request"]["id"] == third
-    )
+    agents = {agent["id"]: agent for agent in service.agents()["agents"]}
+    assert agents["default"]["last_request"]["id"] == third
     with pytest.raises(Refuse, match=EN["reply"]):
         service.reply(third, "answer")
     with pytest.raises(Refuse, match=EN["reply"]):
@@ -552,6 +551,7 @@ def test_finish_reply_race(service):
 
 def test_migrate_v0_ledger(isolated):
     db_path = isolated / "ledger.sqlite"
+    plaintext_token = "PLAINTEXT_REQUEST_TOKEN_9f3a"
     old = sqlite3.connect(db_path)
     old.executescript(
         """
@@ -612,11 +612,40 @@ def test_migrate_v0_ledger(isolated):
         "insert into events values(?,?,?,?)",
         ("t_abcdef0123456789", 0, "question", 205.0),
     )
+    old.execute(
+        """insert into tasks(id,request_id,signature,agent,title,body,queued,status,
+           turn,answer,cwd,session,result) values(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            "t_1111222233334444",
+            plaintext_token,
+            "replied-sig",
+            "default",
+            "replied",
+            "body",
+            400.0,
+            "done",
+            1,
+            "blue",
+            None,
+            "session-3",
+            "done after reply",
+        ),
+    )
+    old.execute(
+        "insert into events values(?,?,?,?)",
+        ("t_1111222233334444", 0, "question", 150.0),
+    )
+    old.execute(
+        "insert into events values(?,?,?,?)",
+        ("t_1111222233334444", 1, "done", 450.0),
+    )
     old.execute("insert into cursors values(?,?,?)", ("cursor-1", "task", "{}"))
     old.commit()
     old.close()
+    assert plaintext_token.encode() in db_path.read_bytes()
 
     ledger = Ledger(isolated)
+    assert plaintext_token.encode() not in db_path.read_bytes()
     with ledger.connect() as db:
         assert db.execute("pragma user_version").fetchone()[0] == 1
         first = dict(db.execute("select * from tasks where id='t_12345678'").fetchone())
@@ -631,6 +660,15 @@ def test_migrate_v0_ledger(isolated):
         assert second["request_id"] == hashlib.sha256(b"other-request").hexdigest()
         assert second["created"] == 200.0 and second["changed"] == 205.0
         assert second["status"] == "needs_reply" and second["result"] == "Which?"
+        replied = dict(
+            db.execute("select * from tasks where id='t_1111222233334444'").fetchone()
+        )
+        assert (
+            replied["request_id"]
+            == hashlib.sha256(plaintext_token.encode()).hexdigest()
+        )
+        assert replied["created"] == 150.0 and replied["changed"] == 450.0
+        assert replied["status"] == "done" and replied["turn"] == 1
         assert db.execute("select id from cursors").fetchall()[0][0] == "cursor-1"
         assert ledger.find(db, "old-request")["id"] == "t_12345678"
 
@@ -674,3 +712,246 @@ def test_identifier_lengths(monkeypatch):
         assert delivery.apps_script(url, "key", identifier, "done", once) == "format"
     script = (Path(__file__).parents[1] / "examples/apps-script/notify.gs").read_text()
     assert "t_[a-f0-9]{6,32}" in script
+
+
+def test_ledger_docstrings():
+    assert "transaction()" in Ledger.changes.__doc__
+    assert "database is locked" in Ledger.changes.__doc__
+    assert "cancelled" in Ledger.finish.__doc__
+    assert "notify" in Ledger.finish.__doc__
+
+
+def test_listing_order(service):
+    first = service.submit("A", "text", "order-a")["id"]
+    second = service.submit("B", "text", "order-b")["id"]
+    with service.ledger.transaction() as db:
+        db.execute(
+            "update tasks set queued=100,created=100,changed=100 where id=?",
+            (first,),
+        )
+        db.execute(
+            "update tasks set queued=200,created=200,changed=200 where id=?",
+            (second,),
+        )
+    ask(service, first)
+    assert [item["id"] for item in service.listing("task")["items"]] == [second, first]
+    assert [item["id"] for item in service.listing("all")["items"]] == [second, first]
+
+
+def test_listing_order_mixed_statuses(service):
+    mixed = [
+        ("t_000000000000000a", "needs_reply", 100.0, 500.0, "question"),
+        ("t_000000000000000b", "done", 150.0, 300.0, "done"),
+        ("t_000000000000000c", "failed", 200.0, 400.0, "failed"),
+        ("t_000000000000000d", "queued", 250.0, None, None),
+        ("t_000000000000000e", "cancelled", 180.0, 350.0, "cancelled"),
+        ("t_000000000000000f", "done", 400.0, 450.0, "done"),
+    ]
+    with service.ledger.transaction() as db:
+        for key, status, queued, occurred, event in mixed:
+            db.execute(
+                """insert into tasks(id,request_id,signature,agent,title,body,queued,
+                   created,changed,hidden,status,turn,result)
+                   values(?,?,'sig','default','title','body',?,?,?,0,?,0,?)""",
+                (key, key, queued, queued, queued, status, status),
+            )
+            if occurred is not None:
+                db.execute(
+                    "insert into events values(?,?,?,?)", (key, 0, event, occurred)
+                )
+    expected = [
+        "t_000000000000000f",
+        "t_000000000000000c",
+        "t_000000000000000e",
+        "t_000000000000000b",
+        "t_000000000000000d",
+        "t_000000000000000a",
+    ]
+    assert [item["id"] for item in service.listing("task")["items"]] == expected
+    assert [item["id"] for item in service.listing("all")["items"]] == expected
+
+
+def test_cancelled_counts_as_finished(service):
+    cancelled = "t_ffffffffffffffff"
+    with service.ledger.transaction() as db:
+        db.execute(
+            """insert into tasks(id,request_id,signature,agent,title,body,queued,
+               created,changed,hidden,status,turn,result)
+               values(?,?,'sig','default','cancelled','body',1,1,1,0,'cancelled',0,'')""",
+            (cancelled, "cap-cancelled"),
+        )
+        db.execute(
+            "insert into events values(?,?,?,?)", (cancelled, 0, "cancelled", 2.0)
+        )
+        for index in range(200):
+            key = f"t_{index + 1:016x}"
+            queued = 1000.0 + index
+            occurred = 2000.0 + index
+            db.execute(
+                """insert into tasks(id,request_id,signature,agent,title,body,queued,
+                   created,changed,hidden,status,turn,result)
+                   values(?,?,'sig','default','done','body',?,?,?,0,'done',0,'ok')""",
+                (key, f"cap-{index}", queued, queued, queued),
+            )
+            db.execute("insert into events values(?,?,?,?)", (key, 0, "done", occurred))
+    items = service.listing("task")["items"]
+    assert len(items) == 200
+    assert cancelled not in {item["id"] for item in items}
+
+
+def test_finish_notify_false_records_silent(service):
+    key = service.submit("title", "text", "quiet")["id"]
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, key, "done", "finished", notify=False)
+    with service.ledger.connect() as db:
+        row = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+        event = db.execute("select event from events where task=?", (key,)).fetchone()[
+            0
+        ]
+    assert row["status"] == "done" and row["result"] == "finished"
+    assert event == "silent"
+
+
+def test_finish_turn_guard(service):
+    key = service.submit("title", "text", "turn-guard")["id"]
+    turn = ask(service, key)
+    service.reply(key, "blue", turn=turn)
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, key, "done", "stale", turn=turn)
+    with service.ledger.connect() as db:
+        row = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+    assert row["status"] == "queued" and row["result"] == ""
+    assert row["turn"] == turn + 1
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, key, "done", "fresh", turn=turn + 1)
+    assert service.result(key)["status"] == "done"
+
+
+def test_finish_keeps_terminal_status(service):
+    key = service.submit("title", "text", "terminal")["id"]
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, key, "done", "first")
+    with service.ledger.connect() as db:
+        changed = db.execute("select changed from tasks where id=?", (key,)).fetchone()[
+            0
+        ]
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, key, "failed", "second")
+    with service.ledger.connect() as db:
+        row = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+        event = db.execute("select event from events where task=?", (key,)).fetchone()[
+            0
+        ]
+    assert row["status"] == "done" and row["result"] == "first"
+    assert row["changed"] == changed
+    assert event == "done"
+
+
+def test_busy_timeout(service):
+    with service.ledger.transaction() as db:
+        assert db.execute("pragma busy_timeout").fetchone()[0] == 15000
+    with service.ledger.connect() as db:
+        assert db.execute("pragma busy_timeout").fetchone()[0] == 15000
+
+
+def test_cancelled_task_not_notified(service, isolated):
+    path = isolated / "config.toml"
+    config.init(path)
+    worker = notify.Notifier(service.cfg, path, service.ledger)
+    keys = []
+    for index, notify_value in enumerate((True, False)):
+        key = service.submit("title", "text", f"cancel-{index}")["id"]
+        ask(service, key)
+        with service.ledger.transaction() as db:
+            service.ledger.finish(db, key, "cancelled", "stopped", notify=notify_value)
+        keys.append(key)
+    with service.ledger.connect() as db:
+        for key in keys:
+            row = db.execute("select status from tasks where id=?", (key,)).fetchone()
+            event = db.execute(
+                "select event from events where task=?", (key,)
+            ).fetchone()[0]
+            assert row[0] == "cancelled" and event == "cancelled"
+    for key in keys:
+        assert worker.active(key) is False
+        assert not any(item == key for item, *_ in worker.events(0, set()))
+
+
+def test_result_queries_by_id(service, monkeypatch):
+    key = service.submit("title", "text", "by-id")["id"]
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, key, "done", "answer")
+
+    def fail(*args, **kwargs):
+        raise AssertionError("rows called")
+
+    monkeypatch.setattr(service.ledger, "rows", fail)
+    result = service.result(key)
+    assert result["id"] == key and result["body"] == "answer"
+
+
+def test_agents_hides_last_request_and_hidden_running(service):
+    visible = service.submit("visible", "text", "agents-1")["id"]
+    hidden = service.submit("hidden", "text", "agents-2")["id"]
+    row = next(row for row in service.ledger.active() if row["id"] == hidden)
+    service.ledger.start(row, Path.home())
+    with service.ledger.transaction() as db:
+        service.ledger.hide(db, [hidden])
+    agents = {agent["id"]: agent for agent in service.agents()["agents"]}
+    assert agents["default"]["last_request"]["id"] == visible
+    assert agents["default"]["status"] == "idle"
+    with service.ledger.transaction() as db:
+        service.ledger.hide(db, [visible])
+    agents = {agent["id"]: agent for agent in service.agents()["agents"]}
+    assert agents["default"]["last_request"] is None
+
+
+def test_hidden_queued_counts_and_runs(service, monkeypatch):
+    service.cfg.agents.max_pending = 1
+    key = service.submit("hidden", "text", "hidden-count")["id"]
+    with service.ledger.transaction() as db:
+        service.ledger.hide(db, [key])
+    with pytest.raises(Refuse, match=EN["capacity"]):
+        service.submit("another", "text", "hidden-count-2")
+    worker = lane.Lane(service.cfg, service.ledger)
+    launched = []
+    monkeypatch.setattr(worker, "spawn", lambda row, cwd: launched.append(row["id"]))
+    worker.cycle()
+    assert launched == [key]
+
+
+def test_cancelled_running_task_blocks_same_agent(service, isolated):
+    first = service.submit("slow", "long-running", "lane-cancel-1")["id"]
+    second = service.submit("quick", "normal", "lane-cancel-2")["id"]
+    worker = lane.Lane(service.cfg, service.ledger)
+    try:
+        worker.cycle()
+        deadline = time.monotonic() + 5
+        while not (isolated / "started").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert (isolated / "started").exists()
+        assert (isolated / "calls").read_text().splitlines() == ["default --source"]
+        assert first in worker.jobs and second not in worker.jobs
+        with service.ledger.transaction() as db:
+            service.ledger.finish(db, first, "cancelled", "cancelled")
+        worker.cycle()
+        time.sleep(0.2)
+        worker.cycle()
+        assert (isolated / "calls").read_text().splitlines() == ["default --source"]
+        assert second not in worker.jobs
+        with service.ledger.connect() as db:
+            status = db.execute(
+                "select status from tasks where id=?", (first,)
+            ).fetchone()[0]
+            assert status == "cancelled"
+    finally:
+        processes = [process for process, _ in worker.jobs.values()]
+        for process in processes:
+            if process.poll() is None:
+                process.stdin.close()
+        for process in processes:
+            try:
+                process.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                process.kill()
+                process.wait()

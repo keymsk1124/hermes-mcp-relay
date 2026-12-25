@@ -45,6 +45,9 @@ class Ledger:
                     db.execute(f"pragma user_version = {SCHEMA_VERSION}")
 
     def migrate(self, db):
+        # Overwrite pages freed by dropping the old table so plaintext
+        # request_ids do not remain in the file after migration.
+        db.execute("pragma secure_delete = on")
         db.execute(
             """create table if not exists events(
               task text, turn integer, event text, occurred real, primary key(task,turn)
@@ -59,17 +62,19 @@ class Ledger:
             return
         if {"created", "changed", "hidden"} <= set(columns):
             return
-        latest = {
-            row[0]: row[1]
-            for row in db.execute("select task,max(occurred) from events group by task")
+        occurrences = {
+            row[0]: (row[1], row[2])
+            for row in db.execute(
+                "select task,min(occurred),max(occurred) from events group by task"
+            )
         }
         db.execute(tasks_sql("tasks_new"))
         rows = db.execute("select rowid,* from tasks order by rowid").fetchall()
         for row in rows:
             old = dict(row)
-            changed = old["queued"]
-            if latest.get(old["id"]) is not None:
-                changed = max(changed, latest[old["id"]])
+            first, last = occurrences.get(old["id"], (None, None))
+            created = old["queued"] if first is None else min(old["queued"], first)
+            changed = old["queued"] if last is None else max(old["queued"], last)
             db.execute(
                 """insert into tasks_new(
                    rowid,id,request_id,signature,agent,title,body,queued,created,
@@ -84,7 +89,7 @@ class Ledger:
                     old["title"],
                     old["body"],
                     old["queued"],
-                    old["queued"],
+                    created,
                     changed,
                     0,
                     old["status"],
@@ -152,6 +157,11 @@ class Ledger:
             raise ValueError("reply")
 
     def finish(self, db, id, status, text, *, notify=True, session=None, turn=None):
+        """Finish an unfinished or needs-reply task and record its event.
+
+        A cancelled task never produces a notification, regardless of notify.
+        notify=False records the event as silent instead of sending it.
+        """
         now = time.time()
         query = """update tasks set status=?,result=?,changed=?,
                    session=coalesce(?,session)
@@ -163,13 +173,12 @@ class Ledger:
         if db.execute(query, values).rowcount == 0:
             return
         row = db.execute("select turn from tasks where id=?", (id,)).fetchone()
-        event = (
-            "silent"
-            if not notify
-            else "question"
-            if status == "needs_reply"
-            else status
-        )
+        if status == "cancelled":
+            event = "cancelled"
+        elif notify:
+            event = "question" if status == "needs_reply" else status
+        else:
+            event = "silent"
         db.execute(
             "insert or replace into events values(?,?,?,?)",
             (id, row["turn"], event, now),
@@ -191,7 +200,9 @@ class Ledger:
         query = """select t.* from tasks t
                    left join events e on e.task=t.id and e.turn=t.turn
                    where t.hidden=0
-                   order by coalesce(e.occurred,t.queued) desc,t.rowid desc"""
+                   order by case when t.status in ('done','failed','cancelled')
+                            then coalesce(e.occurred,t.queued) else t.queued end desc,
+                            t.rowid desc"""
         if limit is not None:
             query += " limit ?"
             result = db.execute(query, (limit,))
@@ -200,6 +211,12 @@ class Ledger:
         return [dict(row) for row in result]
 
     def changes(self, kind, hashes, since):
+        """Return changed item keys and a new cursor for kind.
+
+        Do not call this inside transaction(): it opens its own immediate
+        transaction and would wait on the caller's lock until failing with
+        "database is locked" after the busy timeout.
+        """
         with self.transaction() as db:
             prev = {}
             if since:

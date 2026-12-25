@@ -105,12 +105,17 @@ class Service:
 
     def items(self, kind, issues, only=None):
         if kind in ("all", "task"):
-            with self.ledger.connect() as db:
-                rows = self.ledger.rows(db)
-            allowed = [row for row in rows if self.cfg.agents.allows(row["agent"])]
             if only is not None:
-                allowed = [row for row in allowed if row["id"] == only]
+                with self.ledger.connect() as db:
+                    row = db.execute(
+                        "select * from tasks where id=? and hidden=0", (only,)
+                    ).fetchone()
+                rows = [dict(row)] if row else []
             else:
+                with self.ledger.connect() as db:
+                    rows = self.ledger.rows(db)
+            allowed = [row for row in rows if self.cfg.agents.allows(row["agent"])]
+            if only is None:
                 # A long-running task enters the latest 200 when it finishes.
                 kept = []
                 finished = 0
