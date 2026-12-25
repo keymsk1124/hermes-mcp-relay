@@ -1,5 +1,6 @@
 """Executable fixture, copied into a temporary directory by conftest."""
 
+import json
 import os
 import signal
 import sys
@@ -19,10 +20,19 @@ args = sys.argv[1:]
 assert args[:6] == ["-p", args[1], "chat", "-Q", "--query-file", "-"]
 prompt = sys.stdin.read()
 assert "[[NEEDS_REPLY]]" in prompt
-assert args[6:] in (["--source", "tool"], ["--resume", "test-session"])
+extra = [arg for arg in args[6:] if arg == "--accept-hooks"]
+assert args[6:] in (
+    [*extra, "--source", "tool"],
+    [*extra, "--resume", "test-session"],
+    extra,
+)
 with (home / "calls").open("a") as out:
-    print(args[1], args[6], file=out)
-print("session_id: test-session", file=sys.stderr)
+    print(args[1], *args[6:7], file=out)
+with (home / "launches").open("a") as out:
+    launch = {"argv": sys.argv, "prompt": prompt, "cwd": os.getcwd()}
+    print(json.dumps(launch | {"env": dict(os.environ)}), file=out)
+if "anonymous" not in prompt:
+    print("session_id: test-session", file=sys.stderr)
 if "long-running" in prompt:
 
     def handle(*_):
@@ -32,6 +42,21 @@ if "long-running" in prompt:
     signal.signal(signal.SIGTERM, handle)
     (home / "started").touch()
     time.sleep(60)
+elif "stubborn" in prompt:
+
+    def handle(*_):
+        (home / "stopping").touch()
+
+    signal.signal(signal.SIGTERM, handle)
+    print("private-answer".upper(), flush=True)
+    (home / "started").touch()
+    end = time.monotonic() + 50
+    while not (home / "release").exists() and time.monotonic() < end:
+        time.sleep(0.02)
+elif "reveal" in prompt:
+    # Never spelled out here, so that a search for it finds real copies only.
+    print("private-answer".upper())
+    sys.exit(3 if "crash" in prompt else 0)
 elif "--resume" in args:
     assert "blue" in prompt
     print("accepted " + "x" * 4100)

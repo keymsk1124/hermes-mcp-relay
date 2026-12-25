@@ -147,7 +147,8 @@ def serve(cfg, path, key, extensions, root):
                 extensions.prepare()
                 ledger = Ledger(root)
                 extensions.bind(ledger)
-                http = app(Service(cfg, ledger, extensions), key)
+                service = Service(cfg, ledger, extensions)
+                http = app(service, key)
                 server_config = uvicorn.Config(
                     http,
                     host=cfg.server.host,
@@ -171,7 +172,8 @@ def serve(cfg, path, key, extensions, root):
                     if not shutdown.is_set():
                         started = extensions.start(stop=shutdown.is_set)
                     if started and not shutdown.is_set():
-                        lane = Lane(cfg, ledger, shutdown)
+                        lane = Lane(cfg, ledger, shutdown, extensions.turns)
+                        service.occupied = lane.occupied
                         notify = Notifier(
                             cfg, path, ledger, extensions, stop_event=shutdown
                         )
