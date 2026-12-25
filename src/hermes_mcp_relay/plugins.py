@@ -1,4 +1,5 @@
 import inspect
+import json
 import logging
 import math
 import re
@@ -7,13 +8,14 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
 from queue import SimpleQueue
 from string import Formatter
 from types import MappingProxyType
-from typing import Protocol
+from typing import Any, Literal, Protocol
 
 from . import config, profiles
 from .messages import CATALOG, Refuse
@@ -67,6 +69,120 @@ class Worker:
     fn: Callable[[], None]
 
 
+def _require(valid):
+    if not valid:
+        raise ValueError("plugins.turns")
+
+
+def _plain(value):
+    """Text that can be stored and passed to a process."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return False
+    return "\0" not in value
+
+
+@dataclass(frozen=True)
+class Turn:
+    """One request or reply that is about to run or has run."""
+
+    id: str
+    agent: str
+    title: str
+    body: str
+    turn: int  # 0 for the request, then one more for each reply
+    answer: str | None  # the user's reply; None at turn 0
+    session: str | None  # the conversation a reply resumes
+    cwd: str | None  # the folder an earlier turn ran in
+    queued: float
+    created: float
+
+
+@dataclass(frozen=True)
+class Guard:
+    """A check that runs in its own process before and after the agent."""
+
+    script: Path  # standard library only; started with python -I
+    data: Mapping[str, Any] = field(default_factory=dict)  # passed on as JSON
+
+    def __post_init__(self):
+        _require(isinstance(self.script, Path) and self.script.is_absolute())
+        _require(_plain(str(self.script)) and isinstance(self.data, Mapping))
+        json.dumps(dict(self.data))
+
+
+@dataclass(frozen=True)
+class Launch:
+    args: tuple[str, ...] = ()  # go before --resume or --source tool
+    source_tool: bool = True  # False omits --source tool from a new conversation
+    cwd: Path | None = None  # None keeps the relay's own choice
+    guard: Guard | None = None
+
+    def __post_init__(self):
+        _require(isinstance(self.args, tuple) and all(map(_plain, self.args)))
+        _require(isinstance(self.source_tool, bool))
+        _require(
+            self.cwd is None
+            or (
+                isinstance(self.cwd, Path)
+                and self.cwd.is_absolute()
+                and _plain(str(self.cwd))
+            )
+        )
+        _require(self.guard is None or isinstance(self.guard, Guard))
+
+
+@dataclass(frozen=True)
+class Wait:
+    """Leave the request queued and ask again in the next cycle."""
+
+
+@dataclass(frozen=True)
+class Fail:
+    text: str
+
+    def __post_init__(self):
+        _require(_plain(self.text))
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    """What a finished run left. exit is None if the agent never started."""
+
+    text: str
+    session: str | None
+    exit: int | None
+    # None, "timeout", "interrupted", or the reason a Guard gave ("guard" if the
+    # check itself failed). guard tells which check ended the turn.
+    ended: str | None
+    guard: Literal["before", "after"] | None = None
+    detail: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Verdict:
+    status: Literal["done", "needs_reply", "failed"]
+    text: str
+    note: str = ""  # shown before the text
+    notify: bool = True
+
+    def __post_init__(self):
+        _require(self.status in ("done", "needs_reply", "failed"))
+        _require(isinstance(self.notify, bool))
+        for value in (self.text, self.note):
+            _require(isinstance(value, str))
+            value.encode()
+
+
+class TurnPolicy(Protocol):
+    def prepare(self, turn: Turn) -> AbstractContextManager[Launch | Wait | Fail]: ...
+    def prompt(self, turn: Turn, text: str) -> str: ...
+    def judge(self, turn: Turn, result: TurnResult, verdict: Verdict) -> Verdict: ...
+
+
 @dataclass(frozen=True)
 class Plugin:
     name: str
@@ -75,7 +191,7 @@ class Plugin:
     messages: Mapping[str, str] = field(default_factory=dict)
     checks: Sequence[TextCheck] = ()
     inboxes: Sequence[Inbox] = ()
-    turns: object | None = None
+    turns: TurnPolicy | None = None
     destinations: Sequence[object] = ()
     workers: Sequence[Worker] = ()
     start: Callable[[], None] | None = None
@@ -308,6 +424,7 @@ class Extensions:
         self.plugins: list[Plugin] = []
         self.checks: list[TextCheck] = []
         self.sources: dict[str, Inbox] = {}
+        self.turns: TurnPolicy | None = None
         self.contexts: list[Context] = []
         path = path or Path.home() / ".config/hermes-mcp-relay/config.toml"
         root = root or Path.home() / ".local/state/hermes-mcp-relay"
@@ -375,6 +492,15 @@ class Extensions:
                 _signature(questions, key="plugins.inboxes")
                 _signature(answer, "", "", key="plugins.inboxes")
                 self.sources[prefix] = inbox
+            if plugin.turns is not None:
+                if self.turns is not None:
+                    raise ValueError("plugins.turns")
+                for method, count in (("prepare", 1), ("prompt", 2), ("judge", 3)):
+                    fn = getattr(plugin.turns, method, None)
+                    if not callable(fn):
+                        raise ValueError("plugins.turns")  # noqa: TRY004
+                    _signature(fn, *[None] * count, key="plugins.turns")
+                self.turns = plugin.turns
             self.plugins.append(plugin)
             self._threads[plugin.name] = _PluginThread()
             self.contexts.append(context)
@@ -399,8 +525,6 @@ class Extensions:
                 raise ValueError(key)  # noqa: TRY004
         if plugin.tools:
             raise ValueError("plugins.tools")
-        if plugin.turns is not None:
-            raise ValueError("plugins.turns")
         if plugin.destinations:
             raise ValueError("plugins.destinations")
         if not isinstance(plugin.messages, Mapping):

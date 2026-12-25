@@ -50,9 +50,9 @@ The HTTP request body is limited to 65,536 bytes. A task title can contain up to
 
 Tasks move from `queued` to `running`, then `needs_reply`, `done`, `failed` or `cancelled`. Replies queue a new turn. The prompt asks the agent to end questions with a line containing only `[[NEEDS_REPLY]]`. A missing session ID prevents resumption. Detected blocked actions appear above the answer.
 
-Tasks can move to `cancelled` from `queued`, `running` or `needs_reply` only through the ledger API. The standard tools and CLI provide no way to cancel a task. Cancelled tasks are not notified. Cancelling a running task does not stop its CLI; the next task for the same agent does not start until that CLI exits.
+Tasks can move to `cancelled` from `queued`, `running` or `needs_reply` only through the ledger API. The standard tools and CLI provide no way to cancel a task. Cancelled tasks are not notified. When a running task is cancelled, the relay asks its CLI to interrupt the turn in the next cycle (about every 0.5 seconds) and kills it if it has not exited after 60 seconds. The next task for the same agent does not start until that CLI exits, and `list_agents` reports the agent as `running` until then. This also holds across a relay restart. Once the CLI has exited, the relay removes the partial answer and lock file left in `<state>/runs/`. Moving a running task to `done`, `failed` or `needs_reply` through the ledger API stops its CLI in the same way.
 
-Hidden tasks can be managed only through the ledger API; there is no user-facing way to hide a task. Hidden tasks still count toward `agents.max_pending`, and queued hidden tasks are still executed. If a hidden task is running, `list_agents` reports the agent as `idle`, except that it reports `running` while one of the agent's scheduled jobs is running. Hidden tasks are omitted from listings, results, replies and notifications.
+Hidden tasks can be managed only through the ledger API; there is no user-facing way to hide a task. Hidden tasks still count toward `agents.max_pending`, and queued hidden tasks are still executed. Even if a hidden task is running, or was cancelled or ended through the ledger API while its CLI is still alive, `list_agents` reports the agent as `idle`, except that it reports `running` while one of the agent's scheduled jobs is running. Hidden tasks are omitted from listings, results, replies and notifications.
 
 ## Configuration
 
@@ -121,7 +121,8 @@ key = "value"
 - `schema(db)` runs in one transaction right after the ledger opens (after the state directories are prepared). It may create, alter or drop only tables, indexes, views and triggers whose name and target table (`tbl_name`) start with `<name>_`. `executescript()`, `commit()`, transaction statements and pragmas that set a value are rejected while schema runs. Pragmas that only read, such as `table_info`, are allowed. Changing any other table, index, view or trigger or `user_version`, changing `row_factory` or `text_factory` on `db`, or closing `db` rolls back all schema changes and exits with a configuration error. Changes are found by plain snapshot comparison, not SQL `LIKE`. Changes to rows in the relay's own tables are neither detected nor prevented, because plugins run in the relay process.
 - `start` runs in order after the listener socket and ledger lock are acquired and before MCP accepts requests. It normally has no time limit, and the relay does not continue until it returns. A plugin whose `start` fails must clean up anything it acquired itself because its own `stop` is not called; already-started plugins are stopped in reverse order and the relay exits. When a signal arrives during a `start`, the relay waits up to 3 seconds for that `start` to finish. It skips the remaining starts and stops the plugins whose starts completed, including one that completed during this wait, in reverse order. For a `start` that does not finish in time or fails, the relay logs the plugin name and exception type and does not call that plugin's `stop`.
 - `stop` runs in reverse order on shutdown, including SIGTERM and SIGINT. Each plugin's `start` and `stop` run on one thread dedicated to that plugin, so `stop` can close a SQLite connection that `start` opened. `create`, `schema`, `checks`, inboxes and `workers` run on other threads. Exceptions (including `SystemExit`) are logged and remaining plugins still stop. Shutdown first stops accepting MCP requests, then stops new lane turns, notifications and plugin workers, then calls plugin `stop` hooks in reverse order.
-- `tools`, `turns` and `destinations` are reserved for later versions; leave `turns` unset and `tools` and `destinations` empty. Any value is rejected before startup.
+- `turns` is a `TurnPolicy` that decides whether to launch an agent, edits the prompt and judges the answer. Only one plugin can provide it; a second one is rejected before startup. See "Steps around a run".
+- `tools` and `destinations` are reserved for later versions; leave them empty. Any value is rejected before startup.
 
 `Context` provides `settings`, `data_dir` (`<state>/plugins/<name>`, mode `0700`), `profiles`, `tasks` (the ledger API), `secret(name)` and `check_secrets(text)`. `ctx.data_dir` and `ctx.tasks` are unavailable during `create` and raise an error there; directories are created by `serve` after the lock is taken and before schema runs. `ctx.secret(name)` accepts only names declared in that plugin's `secrets` list; declaring or requesting `API_KEY` is rejected. All declared plugin secret names are accepted when parsing `secrets.env`, while each plugin can still read only its own declarations. A declared secret missing from `secrets.env` returns an empty string (and `check` warns with the name only). It reads `secrets.env` on every call, so replacing a declared secret takes effect without restart. `ctx.check_secrets(text)` raises `Refuse` when the core secret check refuses the text.
 
@@ -133,10 +134,55 @@ The relay waits for plugin calls within these limits:
 | `start` | None. 3 seconds once a signal has arrived |
 | `stop` | 3 seconds per call |
 | `create`, `schema`, `workers` | None |
+| `prepare`, `prompt` and `judge` of `turns` | None. Until one returns, nothing else starts, including tasks of other agents |
+| A `Guard` script | 60 seconds each before and after the run. It is then killed together with its child processes |
 
-When a call exceeds its limit the relay only stops waiting. The call itself keeps running and can overlap with later calls.
+Except for a `Guard`, when a call exceeds its limit the relay only stops waiting. The call itself keeps running and can overlap with later calls.
 
 On the first SIGTERM or SIGINT the relay waits up to 3 seconds to finish MCP requests and up to 3 seconds in total for the lane, notification and worker threads, and then calls plugin `stop` hooks. If a plugin holds a `ctx.tasks` transaction for a long time, a request waiting to write to the ledger can extend the MCP part to about 15 seconds. A second signal exits immediately with status 1. A graceful signal shutdown exits with status 0.
+
+### Steps around a run
+
+`turns` takes an object with the three functions below. They all run one after another on the single lane thread, so leave network access and starting Hermes to a `Guard`. The types in the example are in `hermes_mcp_relay.plugins`.
+
+```python
+class Turns:
+    @contextmanager
+    def prepare(self, turn):
+        yield Launch(guard=Guard(SCRIPT, {"account": "mail"}))
+
+    def prompt(self, turn, text):
+        return text
+
+    def judge(self, turn, result, verdict):
+        return verdict
+```
+
+- `prepare(turn)` is called right before a queued task starts, ahead of the profile check. It returns a context manager that yields one of these:
+  - `Launch(args, source_tool, cwd, guard)` starts the agent. The relay then checks that the profile exists and whether to wait for scheduled jobs. `args` are added right after `--query-file -`, before `--resume` or `--source tool`. `source_tool=False` omits `--source tool` from a new conversation. `cwd` is the absolute path of an existing folder; without it the agent runs in the same folder as without `turns`. If the folder does not exist, the task fails without starting.
+  - `Wait()` leaves the task queued. It is asked again in the next cycle.
+  - `Fail(text)` fails the task with `text` as its result, without starting the agent.
+- The `with` block of `prepare` stays open until the task has been handed to the child process that runs it. Do not keep a ledger transaction open in it: the relay could not write to the ledger and the task would not start. If `prepare` raises or yields anything else, the task does not start and is tried again in the next cycle.
+- `prompt(turn, text)` receives the whole prompt, including the relay's fixed wording, and returns the text for the agent. If it raises, or returns anything but a string that can be encoded as UTF-8, the task fails without starting.
+- `judge(turn, result, verdict)` receives the relay's own `Verdict(status, text, note, notify)` on a finished run and returns the one to record. `result` holds `text` (the answer), `session`, `exit` (the exit status, or `None` if the agent was not started), `ended` (`timeout`, `interrupted`, the reason a `Guard` gave, `guard` if the check itself failed, or `None`), `guard` (`before` or `after`, the check that ended the run, or `None` if no `Guard` ended it) and `detail`. `status` is `done`, `needs_reply` or `failed`, and `note` is placed before `text`. A `needs_reply` without a conversation ID cannot be resumed by a reply, so it is recorded as `failed` with a sentence saying so before `text`. `notify=False` sends no notification. If it raises or returns anything but a `Verdict`, the task fails and the answer is not kept in the ledger. It is also called for a run that was interrupted and left no result. If the relay stops before recording the result, it can be called again for the same run.
+
+When one of these functions fails, the relay logs only the task ID, which function it was and the exception type.
+
+`Guard(script, data)` is a check that runs in a separate process before and after the agent. `script` is the absolute path of a Python file that needs only the standard library; it runs with `python -I`. Its environment variables and working directory are those of Hermes. It reads this JSON from standard input:
+
+| Key | Value |
+| --- | --- |
+| `stage` | `before` or `after` |
+| `data` | The `data` given to `Guard` |
+| `command` | The Hermes executable |
+| `session` | The conversation ID of the finished run. Null for `before` |
+| `started` | When Hermes was started (Unix time). Null for `before` |
+
+If the script exits with status 0 and its standard output is empty, only whitespace, `null`, `{}` or `{"ended": null}`, the run goes on. If it prints `{"ended": "reason", "detail": {…}}`, the agent is not started (`before`) or its answer is discarded (`after`), and the task fails. `ended` is a non-empty string and `detail` an object. `detail` can be omitted, and empty values such as `[]` or `false` count as `{}`. Both are passed on in the `result` of `judge`. A nonzero exit status, more than 60 seconds, more than 65,536 bytes of output or output in any other form has the same effect, with `guard` as `result.ended`.
+
+With a `Guard`, only an answer that passed the `after` check reaches the result file and the ledger. After a timeout, an interruption or a failure of Hermes, `after` is not called and any partial answer is discarded. Child processes of the script are killed with it when the check ends or the relay stops, except for processes detached into a new session.
+
+After a shutdown signal the relay makes no new call to `prompt` or `judge`. A task that was in `prepare` or `prompt` stays `queued`, and its `with` block is closed. If that does not finish within the 3 seconds the relay waits for the lane, the block can be closed before or after the plugin's `stop`, or not at all if the call has not returned when the process exits. A task whose `Guard` check was running when the relay stopped fails as interrupted at the next start. An answer that was waiting for its verdict stays in `<state>/runs/` and is passed to `judge` at the next start.
 
 The in-memory inbox example resets on restart. Plugin code runs in the relay process with the same privileges and is not isolated; inspect plugins before installing them.
 
@@ -144,7 +190,7 @@ The in-memory inbox example resets on restart. Plugin code runs in the relay pro
 
 The relay uses its own SQLite ledger and the Hermes CLI. Each agent handles one relay turn at a time. Different agents can run concurrently. The relay commits the start before launching and never automatically repeats an interrupted turn. Check for partial effects before creating another task. Waiting for cron cannot prevent a new job from starting later. After SIGTERM or SIGINT the relay starts no queued task. A task that was waiting for the ledger lock also stays `queued` and runs after the next start. The relay stops accepting requests, stops the lane, notification and worker threads, and then calls plugin `stop` hooks in reverse order.
 
-Request text travels over stdin. The relay passes only the `HOME` and `LANG` environment variables to Hermes, plus `HERMES_HOME` for a custom home. The ledger retains plaintext requests, replies and results. Request IDs are stored as SHA-256 hashes. The relay reads all of `secrets.env`, including plugin secrets, at startup, in the notification loop about every two seconds, on each `ctx.secret()` call and when checking the text of a factory's `ValueError`. Plugin secrets are not added to Hermes's environment. Hermes may retain conversations or send data to model providers. The secret check is heuristic. Read [SECURITY.md](SECURITY.md) before enabling remote access.
+Request text travels over stdin. The relay passes only the `HOME` and `LANG` environment variables to Hermes and `Guard` scripts, plus `HERMES_HOME` for a custom home. The ledger retains plaintext requests, replies and results. The answer of a finished run is also kept in plaintext in `<state>/runs/` until it is recorded in the ledger. Request IDs are stored as SHA-256 hashes. The relay reads all of `secrets.env`, including plugin secrets, at startup, in the notification loop about every two seconds, on each `ctx.secret()` call and when checking the text of a factory's `ValueError`. Plugin secrets are not added to Hermes's environment. Hermes may retain conversations or send data to model providers. The secret check is heuristic. Read [SECURITY.md](SECURITY.md) before enabling remote access.
 
 A version 0 ledger is migrated automatically when the relay starts. After migration, do not use the ledger with versions from before this change: an older version would accept a retry with the same `request_id` as a new request.
 
