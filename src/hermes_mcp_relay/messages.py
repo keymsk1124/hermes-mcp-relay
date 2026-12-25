@@ -3,6 +3,7 @@
 MARKER = "[[NEEDS_REPLY]]"
 
 EN = {
+    "marker": MARKER,
     "rules": "The relay shows your full answer to the user. This run is non-interactive. Do not use clarify. If you need a reply, stop safely, ask your question and put {marker} alone on the last line. Otherwise omit that line. Mention any actions blocked by approval requirements or other limits.",
     "initial": "{rules}\n\nTitle: {title}\n\n{body}",
     "resume": "User reply:\n{answer}\n\n{rules}",
@@ -44,6 +45,7 @@ EN = {
     "running": "Another relay is using this state directory.",
 }
 JA = {
+    "marker": MARKER,
     "rules": "回答は全文が利用者に表示されます。非対話実行のため clarify は使わないでください。返事が必要なときは安全なところで作業を止め、質問を書き、最後の行に {marker} だけを書いてください。それ以外はこの行を省いてください。承認が必要などの理由で実行できなかった操作も回答に含めてください。",
     "initial": "{rules}\n\n件名：{title}\n\n{body}",
     "resume": "利用者の回答：\n{answer}\n\n{rules}",

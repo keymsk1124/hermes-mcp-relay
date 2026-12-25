@@ -14,7 +14,6 @@ from contextlib import closing
 from pathlib import Path
 
 from . import profiles
-from .messages import MARKER
 
 RUNNER = Path(__file__).with_name("runner.py")
 WAIT_LIMIT = 6 * 3600
@@ -58,7 +57,7 @@ def judge(cfg, row, result):
         return "failed", note + cfg.msg[reason] + (f"\n\n{text}" if text else "")
     lines = text.splitlines()
     outcome = "done"
-    if lines and lines[-1].strip() == MARKER:
+    if lines and lines[-1].strip() == cfg.msg["marker"]:
         outcome = "needs_reply"
         text = "\n".join(lines[:-1]).strip() or cfg.msg["question"]
     elif asked and text.endswith(("?", "？")):
@@ -98,7 +97,7 @@ class Lane:
 
     def prompt(self, row):
         msg = self.cfg.msg
-        rules = msg["rules"].format(marker=MARKER)
+        rules = msg["rules"].format(marker=msg["marker"])
         if row["turn"]:
             return msg["resume"].format(rules=rules, answer=row["answer"])
         return msg["initial"].format(rules=rules, title=row["title"], body=row["body"])

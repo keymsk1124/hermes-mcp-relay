@@ -14,10 +14,13 @@ def digest(value):
 class Service:
     def __init__(self, cfg, ledger, extensions):
         self.cfg = cfg
-        self.msg = cfg.msg
         self.ledger = ledger
         self.extensions = extensions
         self.inbox_lock = Lock()
+
+    @property
+    def msg(self):
+        return self.cfg.msg
 
     def agents(self):
         agents = []

@@ -1,6 +1,6 @@
-"""Install this module in the relay environment to try the two plugin APIs."""
+"""Install this module in the relay environment to try the plugin API."""
 
-from hermes_mcp_relay.plugins import Inbox, Question, TextCheck
+from hermes_mcp_relay.plugins import Context, Plugin, Question, TextCheck
 
 
 def length_check() -> TextCheck:
@@ -30,5 +30,9 @@ class ExampleInbox:
         self.answers[id] = answer
 
 
-def inbox() -> Inbox:
-    return ExampleInbox()
+def create(ctx: Context) -> Plugin:
+    return Plugin(
+        name="relay_extensions",
+        checks=[length_check()],
+        inboxes=[ExampleInbox()],
+    )

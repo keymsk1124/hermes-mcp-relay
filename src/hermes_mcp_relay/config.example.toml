@@ -1,4 +1,5 @@
 [server]
+name = "Hermes MCP Relay"
 host = "127.0.0.1"
 port = 8765
 public_url = ""  # Optional external origin, without /mcp
@@ -20,10 +21,16 @@ agents = []
 
 [checks]
 secrets = true
-plugins = []
-
-[inbox]
-plugins = []
 
 [notify]
 method = "none"
+
+[log]
+file = ""  # Optional rotating log file
+
+# [[plugins]]
+# use = "module:factory"
+# secrets = ["EXAMPLE_TOKEN"]
+#
+# [plugins.settings]
+# key = "value"

@@ -32,7 +32,7 @@ uv run hermes-mcp-relay check
 uv run hermes-mcp-relay serve
 ```
 
-`check` はエージェントを起動せず、設定、ファイルの権限、Hermes の実行ファイルとホーム、プラグインの生成処理を確認します。許可リストが空だと、どのエージェントも表示・実行できません。`check` はリストが空の場合や、`agents.default` または `cron.agents` に許可されていないエージェントがある場合に警告します。全コマンドで `--config PATH` を指定できます。保存先は設定ファイルを変えても `~/.local/state/hermes-mcp-relay` です。同じアカウントではサーバーを一つだけ動かしてください。常駐させる場合は [launchd の plist](examples/hermes-mcp-relay.plist) のパスを実際の絶対パスに置き換えます。`StandardErrorPath` には、実行ユーザーが書き込める既存のディレクトリ内のログファイルを指定します。サービスの PATH が異なる場合は Hermes も絶対パスで指定します。
+`check` はエージェントを起動せず、設定、ファイルの権限、Hermes の実行ファイルとホーム、プラグインの生成処理と宣言を確認します。プラグインの `start` は呼びません。許可リストが空だと、どのエージェントも表示・実行できません。`check` はリストが空の場合や、`agents.default` または `cron.agents` に許可されていないエージェントがある場合に警告します。全コマンドで `--config PATH` を指定できます。保存先は設定ファイルを変えても `~/.local/state/hermes-mcp-relay` です。同じアカウントではサーバーを一つだけ動かしてください。常駐させる場合は [launchd の plist](examples/hermes-mcp-relay.plist) のパスを実際の絶対パスに置き換えます。`StandardErrorPath` には、実行ユーザーが書き込める既存のディレクトリ内のログファイルを指定します。サービスの PATH が異なる場合は Hermes も絶対パスで指定します。
 
 ## クライアントを接続する
 
@@ -54,10 +54,11 @@ HTTP リクエスト本文の上限は 65,536 バイトです。依頼の件名�
 
 ## 設定
 
-[config.example.toml](config.example.toml) が設定例です。未知のキーや型の誤りは受け付けません。通知以外の設定を変更したら再起動してください。
+[config.example.toml](config.example.toml) が設定例です。未知のキーや型の誤りは受け付けません。以前の `checks.plugins` と `inbox.plugins` は受け付けません。通知の設定と、`secrets.env` に置くプラグインの秘密の値以外を変更したら再起動してください。プラグインの秘密の値は `ctx.secret()` を呼ぶたびに読み直します。
 
 | 設定 | 初期値 | 意味 |
 | --- | --- | --- |
+| `server.name` | `Hermes MCP Relay` | MCP の `initialize` で返すサーバー名 |
 | `server.host`、`server.port` | `127.0.0.1`、`8765` | HTTP の待ち受け先 |
 | `server.public_url` | 空 | Host と Origin の検証に使う外向きのオリジン。スキームと必要ならポートを含め、パスや末尾のスラッシュは省く |
 | `server.language` | `en` | メッセージと依頼に追加する指示の言語。`en` または `ja` |
@@ -70,10 +71,12 @@ HTTP リクエスト本文の上限は 65,536 バイトです。依頼の件名�
 | `agents.turn_timeout_minutes` | `60` | 1回の処理の制限時間。正の分数で指定 |
 | `cron.agents` | `[]` | 有効な定期ジョブの結果を表示・通知するエージェント。許可リストとの共通部分が対象 |
 | `checks.secrets` | `true` | 認証情報らしき文字列を含む依頼と返信を拒否 |
-| `checks.plugins`、`inbox.plugins` | `[]` | `module:factory` 形式の文字列のリスト |
 | `notify.method` | `none` | `none`、`webhook`、`apps_script` のいずれか |
+| `log.file` | 空 | 標準エラー出力に加えて書き出す、回転するログファイル（128 KiB × 3 バックアップ） |
 
-`config.toml` と `secrets.env` はどちらも通常ファイルにします。シンボリックリンクは使えません。`config.toml` は所有者だけが書き込めるようにしてください。`secrets.env` は実行ユーザーの所有とし、権限は `0600` にします。`API_KEY`、`NOTIFY_URL`、`NOTIFY_KEY` の値に引用符は付けません。
+プラグインは `[[plugins]]` の項目で設定します。各項目には `use = "module:factory"`、任意の `secrets` のリスト、任意の `[plugins.settings]` を書きます。`[plugins.settings]` はそのままプラグインの生成処理に渡します。詳しくは「プラグイン」を参照してください。
+
+`config.toml` と `secrets.env` はどちらも通常ファイルにします。シンボリックリンクは使えません。`config.toml` は所有者だけが書き込めるようにしてください。`secrets.env` は実行ユーザーの所有とし、権限は `0600` にします。`API_KEY`、`NOTIFY_URL`、`NOTIFY_KEY` と宣言したプラグインの秘密の値に引用符は付けません。
 
 API キーを交換するには、リポジトリのルートで `uv run hermes-mcp-relay rotate-key` を実行し、中継を再起動してクライアントの鍵を更新します。再起動までは古い API キーが有効です。
 
@@ -88,29 +91,45 @@ API キーを交換するには、リポジトリのルートで `uv run hermes-
 
 通知を一時停止して再送待ちを取り消すには、`NOTIFY_URL` を空にするか、`notify.method` を `none` にします。中継は約2秒ごとに設定を読み直します。送信中の場合はその送信が終わってから読み直します。中継を起動したまま1分待ってから設定を戻してください。中継が一時停止を検知してから再開するまでの出来事は通知しません。
 
-中継は待ち受け先と運用上の警告を標準エラー出力に書き出します。通知の送信時には項目 ID、イベント、結果コードを記録します。届かないときは Webhook の `rejected` や Apps Script の `key` を確認してください。送信ログに依頼文、通知先 URL、鍵は含めません。
+中継は待ち受け先と運用上の警告を標準エラー出力に書き出します。`log.file` を指定すると、同じログを回転するファイル（1ファイル128 KiB、最大3バックアップ）にも書き出します。通知の送信時には項目 ID、イベント、結果コードを記録します。届かないときは Webhook の `rejected` や Apps Script の `key` を確認してください。ログに依頼文、引数、通知先 URL、鍵は含めません。
 
 ## プラグイン
 
-信頼できるモジュールを中継の Python 環境にインストールします。[二つの実装例](examples/relay_extensions.py) と[型定義](src/hermes_mcp_relay/plugins.py)を参照してください。リポジトリのルートで `export PYTHONPATH="$PWD/examples"` を実行すると、同じシェルで起動する `check` と `serve` が `relay_extensions` を読み込めます。常駐させる場合は、サービスの環境変数 `PYTHONPATH` にこの信頼できるディレクトリの絶対パスを指定します。
+信頼できるモジュールを中継の Python 環境にインストールします。[実装例](examples/relay_extensions.py) と[型定義](src/hermes_mcp_relay/plugins.py)を参照してください。リポジトリのルートで `export PYTHONPATH="$PWD/examples"` を実行すると、同じシェルで起動する `check` と `serve` が `relay_extensions` を読み込めます。常駐させる場合は、サービスの環境変数 `PYTHONPATH` にこの信頼できるディレクトリの絶対パスを指定します。
 
-二つの例を有効にするには、`init` が `config.toml` に作成した `[checks]` と `[inbox]` の `plugins` を編集します。同じセクションの見出しをもう一度書くと TOML の構文エラーになります。
+プラグインは設定に書いた順に読み込みます。
 
 ```toml
-[checks]
-plugins = ["relay_extensions:length_check"]
+[[plugins]]
+use = "relay_extensions:create"
+secrets = ["EXAMPLE_TOKEN"]
 
-[inbox]
-plugins = ["relay_extensions:inbox"]
+[plugins.settings]
+key = "value"
 ```
 
-引数なしのファクトリから同期関数 `(agent, text) -> str | None` または受信箱を返します。検査関数は件名と本文をまとめた文字列か返信を受け取り、拒否理由または `None` を返します。受信箱への返信ではエージェントの ID は空文字列です。受信箱には `prefix`、`Question(id, title, body)` を列挙する `questions()`、回答を記録する `answer(id, answer)` が必要です。ID は指定の接頭辞で始めます。接頭辞同士や `t_`、`job-` と前方一致するものは使えません。回答の保存と質問の終了は情報源側で一度に確定してください。例の内容はメモリ上にあり再起動で消えます。一つの情報源が読めなくても他の結果は取得できます。
+`use` は `module:factory` 形式です。中継はモジュールを読み込み、生成処理を `Context` で呼び、`Plugin` を返してもらいます。生成処理は `check` と `serve` の両方で呼ばれるため、副作用を持たせないでください。プラグインの `name` は `^[a-z][a-z0-9_]{0,31}$` に合う一意な名前にします。名前は台帳の表の接頭辞と、`<state>/plugins/` 以下の保存先のディレクトリ名にも使います。項目は書いた順に処理します。
+
+`Plugin` の欄は次のとおりです。
+
+- `messages` は、設定した言語の中核の文言（返事待ちの印である `marker` を含む）を差し替えます。キーは中核にあるキーに限り、2つのプラグインが同じキーを差し替えることはできません。
+- `checks` は同期関数 `(agent, text) -> str | None` の列です。件名と本文をまとめた文字列か返信を受け取り、拒否理由または `None` を返します。受信箱への返信ではエージェントの ID は空文字列です。
+- `inboxes` は `prefix`、`Question(id, title, body)` を列挙する `questions()`、回答を記録する `answer(id, answer)` を持つ受信箱です。ID は指定の接頭辞で始めます。接頭辞同士や `t_`、`job-` と前方一致するものは使えません。回答の保存と質問の終了は情報源側で一度に確定してください。一つの情報源が読めなくても他の結果は取得できます。
+- `workers` は `Worker(every, fn)` の列です。1つにつき1スレッドで動かし、呼び出しが終わってから `every` 秒後に次の回を呼びます。例外は種別だけを記録し、次の回に続けます。
+- `schema(db)` は台帳を開いた直後に1つのトランザクションで呼びます。名前が `<name>_` で始まる表と索引だけを作成・変更・削除できます。それ以外を変えた場合はすべてのスキーマ変更を巻き戻して終了します。
+- `start` は待ち受けポートと台帳のロックを取った後、MCP の受付を始める前に、書いた順に呼びます。失敗した場合は起動済みのプラグインを逆順に `stop` して終了します。
+- `stop` は終了時に逆順に呼びます。SIGTERM と SIGINT でも呼びます。例外は記録し、残りのプラグインの `stop` は続けます。終了時は MCP の受付を止め、プラグインの `stop` を呼び、その後にレーン、通知、プラグインのワーカーを止めます。
+- `tools`、`turns`、`destinations` は将来のための欄です。この版では `turns` を未指定にし、`tools` と `destinations` を空にします。値が入っていると起動前に拒否します。
+
+`Context` には `settings`、`data_dir`（`<state>/plugins/<name>`、権限 `0700`）、`profiles`、`tasks`（台帳 API）、`secret(name)`、`check_secrets(text)` があります。`ctx.secret(name)` はそのプラグインの `secrets` で宣言した名前だけを受け付け、`API_KEY` の宣言と取得は拒否します。呼ぶたびに `secrets.env` を読むため、宣言した秘密の値を差し替えると再起動なしで新しい値になります。`ctx.check_secrets(text)` は中核の秘密の検査で拒否するとき `Refuse` を投げます。
+
+例の受信箱はメモリ上にあり再起動で消えます。プラグインは中継と同じプロセスで同じ権限のまま動き、隔離されません。信頼できるものだけをインストールしてください。
 
 ## 安全性と実行の仕組み
 
-中継は専用の SQLite 台帳と Hermes CLI を使います。同じエージェントへの依頼は一つずつ、異なるエージェントへの依頼は並行して処理します。起動前に開始を記録し、中断した処理は自動で再実行しません。新たに依頼する前に、途中まで実行された操作がないか確認してください。定期ジョブを待つ設定でも、処理を始めた後に別のジョブが始まることは防げません。
+中継は専用の SQLite 台帳と Hermes CLI を使います。同じエージェントへの依頼は一つずつ、異なるエージェントへの依頼は並行して処理します。起動前に開始を記録し、中断した処理は自動で再実行しません。新たに依頼する前に、途中まで実行された操作がないか確認してください。定期ジョブを待つ設定でも、処理を始めた後に別のジョブが始まることは防げません。SIGTERM と SIGINT を受けたときは受付を止め、プラグインの `stop` を逆順に呼び、レーン・通知・ワーカーのスレッドを止めてから終了します。
 
-依頼文は標準入力で渡します。Hermes に渡す環境変数は `HOME`、`LANG` と、ホームを変更した場合の `HERMES_HOME` だけです。台帳には依頼・返信・結果が平文で残ります。`request_id` は SHA-256 のハッシュで保存します。Hermes が会話を保存したり、モデル提供元にデータを送ったりすることもあります。秘密情報の検査には見落としがあります。外部から接続する前に [SECURITY.md](SECURITY.md) をお読みください。
+依頼文は標準入力で渡します。Hermes に渡す環境変数は `HOME`、`LANG` と、ホームを変更した場合の `HERMES_HOME` だけです。台帳には依頼・返信・結果が平文で残ります。`request_id` は SHA-256 のハッシュで保存します。プラグインの秘密の値は求められたときだけ `secrets.env` から読み、Hermes の環境変数には追加しません。Hermes が会話を保存したり、モデル提供元にデータを送ったりすることもあります。秘密情報の検査には見落としがあります。外部から接続する前に [SECURITY.md](SECURITY.md) をお読みください。
 
 起動時、版0の台帳は自動で移行されます。移行後の台帳は、この変更より前の版で使わないでください。前の版で開くと、同じ `request_id` の再送を新しい依頼として受け付けてしまいます。
 

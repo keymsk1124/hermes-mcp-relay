@@ -7,14 +7,18 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import textwrap
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, closing, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlsplit
 
 import httpx
+import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -128,6 +132,48 @@ async def running(path, url, key):
                 ):
                     await session.initialize()
                     yield process, session
+        finally:
+            if process.returncode is None:
+                process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 5)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+
+
+@asynccontextmanager
+async def serving(path, url, key):
+    with (path.parent / "output").open("ab") as out:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "hermes_mcp_relay.cli",
+            "serve",
+            "--config",
+            str(path),
+            env={
+                "HOME": str(path.parent),
+                "PATH": str(path.parent),
+                "LANG": "en_US.UTF-8",
+            },
+            stdout=out,
+            stderr=out,
+        )
+        try:
+            async with httpx.AsyncClient(trust_env=False) as http:
+                for _ in range(200):
+                    assert process.returncode is None, (
+                        path.parent / "output"
+                    ).read_text()
+                    try:
+                        assert (await http.get(url)).status_code == 401
+                        break
+                    except httpx.ConnectError:
+                        await asyncio.sleep(0.05)
+                else:
+                    raise AssertionError("Server did not start")
+            yield process
         finally:
             if process.returncode is None:
                 process.terminate()
@@ -372,10 +418,14 @@ def test_raising_check(isolated):
     async def scenario():
         path, url, key, _ = setup(isolated)
         (isolated / "sample_check.py").write_text(
-            "def factory():\n    def check(agent,text):\n        raise RuntimeError(text)\n    return check\n"
+            "from hermes_mcp_relay.plugins import Plugin\n"
+            "def create(ctx):\n"
+            "    def check(agent,text):\n"
+            "        raise RuntimeError(text)\n"
+            "    return Plugin(name='sample_check', checks=[check])\n"
         )
         with path.open("a") as f:
-            f.write('[checks]\nplugins=["sample_check:factory"]\n')
+            f.write('[[plugins]]\nuse="sample_check:create"\n')
         async with running(path, url, key) as (_, session):
             result = await call(
                 session,
@@ -400,5 +450,456 @@ def test_ctrl_c(isolated):
         output = (isolated / "output").read_text()
         assert "Traceback" not in output and "KeyboardInterrupt" not in output
         assert process.returncode == 0
+
+    asyncio.run(scenario())
+
+
+def test_plugin_start_failure_cleans_up(isolated):
+    path, url, _, _ = setup(isolated)
+    port = urlsplit(url).port
+    log = isolated / "lifecycle.log"
+    (isolated / "sample_start_failure.py").write_text(
+        textwrap.dedent(
+            """
+            import fcntl
+            import socket
+            from pathlib import Path
+            from hermes_mcp_relay.plugins import Plugin
+
+            def create(ctx):
+                log = Path(ctx.settings["log"])
+                label = ctx.settings["label"]
+
+                def write(message):
+                    with log.open("a") as f:
+                        f.write(message + "\\n")
+
+                def start():
+                    write("start " + label)
+                    sock = socket.socket()
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        sock.bind(("127.0.0.1", ctx.settings["port"]))
+                        write("port-free")
+                    except OSError:
+                        write("port-busy")
+                    finally:
+                        sock.close()
+                    lock = ctx.data_dir.parent.parent / "server.lock"
+                    with lock.open("a") as file:
+                        try:
+                            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            write("lock-free")
+                        except BlockingIOError:
+                            write("lock-held")
+                    if ctx.settings.get("fail"):
+                        raise RuntimeError("start failed")
+
+                def stop():
+                    write("stop " + label)
+
+                return Plugin(name=ctx.settings["name"], start=start, stop=stop)
+            """
+        )
+    )
+
+    def entry(name, label, fail=False):
+        settings = [
+            f'name = "{name}"',
+            f'label = "{label}"',
+            f"port = {port}",
+            f"log = {json.dumps(str(log))}",
+        ]
+        if fail:
+            settings.append("fail = true")
+        return (
+            '[[plugins]]\nuse = "sample_start_failure:create"\n'
+            + "[plugins.settings]\n"
+            + "\n".join(settings)
+            + "\n"
+        )
+
+    path.write_text(
+        path.read_text()
+        + "\n"
+        + entry("sample_a", "a")
+        + entry("sample_b", "b")
+        + entry("sample_c", "c", fail=True)
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "hermes_mcp_relay.cli",
+            "serve",
+            "--config",
+            str(path),
+        ],
+        env={
+            "HOME": str(isolated),
+            "PATH": str(isolated),
+            "LANG": "en_US.UTF-8",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert "plugins.start" in result.stderr
+    assert log.read_text().splitlines() == [
+        "start a",
+        "port-busy",
+        "lock-held",
+        "start b",
+        "port-busy",
+        "lock-held",
+        "start c",
+        "port-busy",
+        "lock-held",
+        "stop b",
+        "stop a",
+    ]
+    with socket.create_server((HOST, port)):
+        pass
+
+
+@pytest.mark.parametrize(
+    "sig", [signal.SIGTERM, signal.SIGINT], ids=["sigterm", "sigint"]
+)
+def test_signal_stops_plugins_then_workers(isolated, sig):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "lifecycle.log"
+        (isolated / "sample_lifecycle.py").write_text(
+            textwrap.dedent(
+                """
+                import time
+                from pathlib import Path
+                from hermes_mcp_relay.plugins import Plugin, Worker
+
+                def create(ctx):
+                    log = Path(ctx.settings["log"])
+                    label = ctx.settings["label"]
+                    name = ctx.settings["name"]
+
+                    def write(message):
+                        with log.open("a") as f:
+                            f.write(message + "\\n")
+
+                    def start():
+                        write("start " + label)
+
+                    def stop():
+                        write("stop " + label + " start")
+                        if ctx.settings.get("sleep"):
+                            time.sleep(ctx.settings["sleep"])
+                        write("stop " + label + " end")
+
+                    def tick():
+                        write("tick " + label)
+
+                    def schema(db):
+                        db.execute(f"create table {name}_tick(id text)")
+
+                    workers = (
+                        [Worker(every=0.03, fn=tick)]
+                        if ctx.settings.get("worker")
+                        else []
+                    )
+                    return Plugin(
+                        name=name,
+                        schema=schema,
+                        start=start,
+                        stop=stop,
+                        workers=workers,
+                    )
+                """
+            )
+        )
+
+        def entry(name, label, worker=False, sleep=0):
+            lines = [
+                "[[plugins]]",
+                'use = "sample_lifecycle:create"',
+                "[plugins.settings]",
+                f'name = "{name}"',
+                f'label = "{label}"',
+                f"log = {json.dumps(str(log))}",
+            ]
+            if worker:
+                lines.append("worker = true")
+            if sleep:
+                lines.append(f"sleep = {sleep}")
+            return "\n".join(lines) + "\n"
+
+        path.write_text(
+            path.read_text()
+            + "\n"
+            + entry("sample_alpha", "alpha", worker=True, sleep=0.2)
+            + entry("sample_beta", "beta")
+            + entry("sample_gamma", "gamma")
+        )
+        async with serving(path, url, key) as process:
+            for _ in range(100):
+                lines = log.read_text().splitlines() if log.exists() else []
+                if "start gamma" in lines and "tick alpha" in lines:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError(lines)
+            process.send_signal(sig)
+            await asyncio.wait_for(process.wait(), 5)
+            assert process.returncode == 0
+        lines = log.read_text().splitlines()
+        stops = [line for line in lines if line.startswith("stop ")]
+        assert stops == [
+            "stop gamma start",
+            "stop gamma end",
+            "stop beta start",
+            "stop beta end",
+            "stop alpha start",
+            "stop alpha end",
+        ]
+        start = lines.index("stop alpha start")
+        end = lines.index("stop alpha end")
+        assert any(line == "tick alpha" for line in lines[start + 1 : end])
+        before = log.read_text()
+        await asyncio.sleep(0.1)
+        assert log.read_text() == before
+        ledger = isolated / ".local/state/hermes-mcp-relay/ledger.sqlite"
+        with closing(sqlite3.connect(ledger)) as db:
+            tables = {
+                row[0]
+                for row in db.execute(
+                    "select name from sqlite_master where type='table'"
+                )
+            }
+        assert {"sample_alpha_tick", "sample_beta_tick", "sample_gamma_tick"} <= tables
+
+    asyncio.run(scenario())
+
+
+def test_worker_exception_continues_and_log_file(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        out = isolated / "worker.txt"
+        count = isolated / "count.txt"
+        log = isolated / "logs/relay.log"
+        (isolated / "sample_worker.py").write_text(
+            textwrap.dedent(
+                """
+                from pathlib import Path
+                from hermes_mcp_relay.plugins import Plugin, Worker
+
+                def create(ctx):
+                    out = Path(ctx.settings["out"])
+                    count = Path(ctx.settings["count"])
+
+                    def tick():
+                        calls = int(count.read_text()) if count.exists() else 0
+                        count.write_text(str(calls + 1))
+                        if calls == 0:
+                            raise ValueError("private worker detail")
+                        out.write_text("recovered")
+
+                    return Plugin(
+                        name="sample_worker",
+                        workers=[Worker(every=0.05, fn=tick)],
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + f"""
+[log]
+file = {json.dumps(str(log))}
+
+[[plugins]]
+use = "sample_worker:create"
+[plugins.settings]
+out = {json.dumps(str(out))}
+count = {json.dumps(str(count))}
+"""
+        )
+        async with serving(path, url, key) as process:
+            for _ in range(100):
+                if out.exists() and out.read_text() == "recovered":
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("worker did not recover")
+            process.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), 5)
+            assert process.returncode == 0
+        assert int(count.read_text()) >= 2
+        logged = log.read_text()
+        assert "plugin worker failed sample_worker ValueError" in logged
+        assert "private worker detail" not in logged
+        output = (isolated / "output").read_text()
+        assert "plugin worker failed sample_worker ValueError" in output
+        assert "private worker detail" not in output
+
+    asyncio.run(scenario())
+
+
+def test_check_does_not_start_plugins(isolated):
+    path, _, _, _ = setup(isolated)
+    log = isolated / "check.log"
+    (isolated / "sample_check_plugin.py").write_text(
+        textwrap.dedent(
+            """
+            from pathlib import Path
+            from hermes_mcp_relay.plugins import Plugin
+
+            def create(ctx):
+                log = Path(ctx.settings["log"])
+                with log.open("a") as f:
+                    f.write("create\\n")
+
+                def start():
+                    with log.open("a") as f:
+                        f.write("start\\n")
+                    raise RuntimeError("start called")
+
+                def stop():
+                    with log.open("a") as f:
+                        f.write("stop\\n")
+
+                return Plugin(
+                    name="sample_check_plugin",
+                    messages={"ok": "Plugin checked."},
+                    start=start,
+                    stop=stop,
+                )
+            """
+        )
+    )
+    path.write_text(
+        path.read_text()
+        + f"""
+[[plugins]]
+use = "sample_check_plugin:create"
+[plugins.settings]
+log = {json.dumps(str(log))}
+"""
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "hermes_mcp_relay.cli",
+            "check",
+            "--config",
+            str(path),
+        ],
+        env={
+            "HOME": str(isolated),
+            "PATH": str(isolated),
+            "LANG": "en_US.UTF-8",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "Plugin checked."
+    assert log.read_text().splitlines() == ["create"]
+    assert not (isolated / ".local/state/hermes-mcp-relay/server.lock").exists()
+
+
+def test_invalid_schema_rejected_by_serve(isolated):
+    path, _, _, _ = setup(isolated)
+    log = isolated / "schema.log"
+    (isolated / "sample_schema_plugin.py").write_text(
+        textwrap.dedent(
+            """
+            from pathlib import Path
+            from hermes_mcp_relay.plugins import Plugin
+
+            def create(ctx):
+                log = Path(ctx.settings["log"])
+
+                def schema(db):
+                    db.execute("create table sample_schema_ok(id text)")
+                    db.execute("create table outside_prefix(id text)")
+
+                def start():
+                    with log.open("a") as f:
+                        f.write("start\\n")
+
+                return Plugin(
+                    name="sample_schema_plugin",
+                    schema=schema,
+                    start=start,
+                )
+            """
+        )
+    )
+    path.write_text(
+        path.read_text()
+        + f"""
+[[plugins]]
+use = "sample_schema_plugin:create"
+[plugins.settings]
+log = {json.dumps(str(log))}
+"""
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "hermes_mcp_relay.cli",
+            "serve",
+            "--config",
+            str(path),
+        ],
+        env={
+            "HOME": str(isolated),
+            "PATH": str(isolated),
+            "LANG": "en_US.UTF-8",
+        },
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert "plugins.schema" in result.stderr
+    assert not log.exists()
+    ledger = isolated / ".local/state/hermes-mcp-relay/ledger.sqlite"
+    with closing(sqlite3.connect(ledger)) as db:
+        names = {
+            row[0]
+            for row in db.execute(
+                """select name from sqlite_master
+                   where name in ('sample_schema_ok','outside_prefix')"""
+            )
+        }
+    assert names == set()
+
+
+def test_server_name(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        path.write_text(
+            path.read_text().replace("[server]", '[server]\nname = "Sample Relay"')
+        )
+        async with serving(path, url, key) as process:
+            async with httpx.AsyncClient(trust_env=False) as http:
+                http.headers["Authorization"] = "Bearer " + key
+                async with (
+                    streamable_http_client(
+                        url, http_client=http, terminate_on_close=False
+                    ) as (read, write, _),
+                    ClientSession(read, write) as session,
+                ):
+                    result = await session.initialize()
+                    assert result.serverInfo.name == "Sample Relay"
+            process.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), 5)
+            assert process.returncode == 0
 
     asyncio.run(scenario())

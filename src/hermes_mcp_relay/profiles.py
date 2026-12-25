@@ -34,6 +34,35 @@ READ_ERRORS = (
 )
 
 
+class Profiles:
+    """Profile data bound to one configuration."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def home(self, agent):
+        return home(self.cfg, agent)
+
+    def names(self):
+        return names(self.cfg)
+
+    def exists(self, agent):
+        return exists(self.cfg, agent)
+
+    def description(self, agent):
+        path = agent if isinstance(agent, Path) else self.home(agent)
+        return description(path)
+
+    def _cron(self, agent):
+        return agent if isinstance(agent, Path) else self.home(agent) / "cron"
+
+    def jobs(self, agent):
+        return jobs_in(self._cron(agent))
+
+    def cron_running(self, agent):
+        return cron_running(self._cron(agent))
+
+
 def readonly(path):
     return sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)
 
