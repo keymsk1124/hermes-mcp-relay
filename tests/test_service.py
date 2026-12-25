@@ -15,7 +15,7 @@ import pytest
 from hermes_mcp_relay import cli, config, delivery, lane, notify
 from hermes_mcp_relay.ledger import Ledger
 from hermes_mcp_relay.messages import EN, JA, Refuse
-from hermes_mcp_relay.plugins import Extensions, Question
+from hermes_mcp_relay.plugins import Extensions, Plugin, Question
 from hermes_mcp_relay.service import Service
 
 
@@ -38,7 +38,10 @@ def test_messages():
         ('[checks]\nsecrets="false"', "checks.secrets"),
         ("[hermes]\ncmd=1", "hermes.cmd"),
         ('[notify]\nmethod="unknown"', "notify.method"),
-        ("[inbox]\nplugins=[1]", "inbox.plugins"),
+        ("[inbox]\nplugins=[]", "inbox"),
+        ("[checks]\nplugins=[]", "checks.plugins"),
+        ('[server]\nname=""', "server.name"),
+        ("[log]\nfile=1", "log.file"),
         ("[agents]\nturn_timeout_minutes=0", "agents.turn_timeout_minutes"),
     ],
 )
@@ -161,6 +164,33 @@ def test_lanes_and_cron_wait(service, monkeypatch):
     assert launched == ["default", "second"]
 
 
+def test_ledger_does_not_start_after_stop(service):
+    key = service.submit("title", "text", "stop-start")["id"]
+    row = service.ledger.active()[0]
+    stop = threading.Event()
+    stop.set()
+    assert service.ledger.start(row, Path.home(), stop) == 0
+    assert service.result(key)["status"] == "queued"
+    stop.clear()
+    assert service.ledger.start(row, Path.home(), stop) == 1
+
+
+def test_lane_stops_between_rows(service, monkeypatch):
+    for i, agent in enumerate(("default", "second")):
+        service.submit("title", "text", str(i), agent)
+    stop = threading.Event()
+    worker = lane.Lane(service.cfg, service.ledger, stop)
+    begun = []
+
+    def begin(row):
+        begun.append(row["agent"])
+        stop.set()
+
+    monkeypatch.setattr(worker, "begin", begin)
+    worker.cycle()
+    assert begun == ["default"]
+
+
 def test_held_lock(service, monkeypatch):
     key = service.submit("title", "text", "req")["id"]
     worker = lane.Lane(service.cfg, service.ledger)
@@ -233,10 +263,29 @@ def policy():
     return lambda agent, text: "refused" if "deny" in text else None
 
 
+def source_plugin(ctx):
+    return Plugin(name="sample_one", inboxes=[Source()])
+
+
+def source_plugin_again(ctx):
+    return Plugin(name="sample_two", inboxes=[Source()])
+
+
+def broken_plugin(ctx):
+    return Plugin(name="sample_broken", inboxes=[Broken()])
+
+
+def policy_plugin(ctx):
+    return Plugin(name="sample_policy", checks=[policy()])
+
+
 def test_plugins(service):
     cfg = service.cfg
-    cfg.inbox.plugins = [f"{__name__}:Source", f"{__name__}:Broken"]
-    cfg.checks.plugins = [f"{__name__}:policy"]
+    cfg.plugins = [
+        config.PluginEntry(use=f"{__name__}:source_plugin"),
+        config.PluginEntry(use=f"{__name__}:broken_plugin"),
+        config.PluginEntry(use=f"{__name__}:policy_plugin"),
+    ]
     service.extensions = Extensions(cfg)
     service.submit("test", "text", "req")
     with pytest.raises(Refuse, match="refused"):
@@ -247,7 +296,7 @@ def test_plugins(service):
     service.reply("ask-1", "red")
     assert service.extensions.sources["ask-"].saved == "red"
     assert not service.listing("inbox")["items"]
-    cfg.inbox.plugins.append(f"{__name__}:Source")
+    cfg.plugins.append(config.PluginEntry(use=f"{__name__}:source_plugin_again"))
     with pytest.raises(ValueError, match="prefix"):
         Extensions(cfg)
 
@@ -255,8 +304,9 @@ def test_plugins(service):
 def test_reserved_prefix(monkeypatch):
     for prefix in ("t", "t_x", "job-", "job-a"):
         monkeypatch.setattr(Source, "prefix", prefix)
+        cfg = config.Config(plugins=[{"use": f"{__name__}:source_plugin"}])
         with pytest.raises(ValueError, match="prefix"):
-            Extensions(config.Config(inbox={"plugins": [f"{__name__}:Source"]}))
+            Extensions(cfg)
 
 
 def test_retry_after_removal(service):
@@ -714,11 +764,197 @@ def test_identifier_lengths(monkeypatch):
     assert "t_[a-f0-9]{6,32}" in script
 
 
-def test_ledger_docstrings():
-    assert "transaction()" in Ledger.changes.__doc__
-    assert "database is locked" in Ledger.changes.__doc__
-    assert "cancelled" in Ledger.finish.__doc__
-    assert "notify" in Ledger.finish.__doc__
+def test_changes_inside_transaction_locks(service, monkeypatch):
+    import hermes_mcp_relay.ledger as ledger_module
+
+    monkeypatch.setattr(ledger_module, "BUSY_TIMEOUT", 0)
+    with (
+        service.ledger.transaction(),
+        pytest.raises(sqlite3.OperationalError, match="locked"),
+    ):
+        service.ledger.changes("task", {}, None)
+
+
+def test_ledger_reply_turn_guard(service):
+    key = service.submit("title", "text", "ledger-reply-turn")["id"]
+    turn = ask(service, key)
+    with service.ledger.transaction() as db, pytest.raises(ValueError):
+        service.ledger.reply(db, key, "stale", turn=turn + 1)
+    with service.ledger.connect() as db:
+        row = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+    assert row["status"] == "needs_reply" and row["turn"] == turn
+    assert row["answer"] is None
+    with service.ledger.transaction() as db:
+        service.ledger.reply(db, key, "fresh", turn=turn)
+    with service.ledger.connect() as db:
+        row = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+    assert row["status"] == "queued" and row["turn"] == turn + 1
+    assert row["answer"] == "fresh"
+
+
+def test_lane_start_failure_passes_turn(service, monkeypatch):
+    key = service.submit("title", "text", "lane-start-turn", "second")["id"]
+    row = dict(service.ledger.active()[0])
+    (service.cfg.hermes.root / "profiles/second/profile.yaml").unlink()
+    original = service.ledger.start
+
+    def start_then_advance(current, cwd, stop_event=None):
+        result = original(current, cwd)
+        with service.ledger.transaction() as db:
+            db.execute("update tasks set turn=1 where id=?", (key,))
+        return result
+
+    monkeypatch.setattr(service.ledger, "start", start_then_advance)
+    worker = lane.Lane(service.cfg, service.ledger)
+    worker.begin(row)
+    with service.ledger.connect() as db:
+        current = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+    assert current["status"] == "running" and current["turn"] == 1
+    assert current["result"] == ""
+
+
+def test_lane_recover_passes_turn(service):
+    key = service.submit("title", "text", "lane-recover-turn")["id"]
+    row = dict(service.ledger.active()[0])
+    service.ledger.start(row, Path.home())
+    runs = service.ledger.root / "runs"
+    runs.mkdir(mode=0o700, exist_ok=True)
+    (runs / f"{key}.json").write_text(
+        json.dumps(
+            {
+                "turn": row["turn"],
+                "session": "s",
+                "ended": None,
+                "exit": 0,
+                "text": "ok",
+            }
+        )
+    )
+    with service.ledger.transaction() as db:
+        db.execute("update tasks set turn=1 where id=?", (key,))
+    worker = lane.Lane(service.cfg, service.ledger)
+    worker.recover(row)
+    with service.ledger.connect() as db:
+        current = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+    assert current["status"] == "running" and current["turn"] == 1
+    assert current["result"] == ""
+
+
+def test_rows_joins_event_of_current_turn(service):
+    first = service.submit("A", "text", "rows-turn-a")["id"]
+    second = service.submit("B", "text", "rows-turn-b")["id"]
+    with service.ledger.transaction() as db:
+        db.execute(
+            """update tasks set status='done',queued=100,created=100,changed=250,
+               turn=1,result='' where id=?""",
+            (first,),
+        )
+        db.execute(
+            """update tasks set status='done',queued=100,created=100,changed=300,
+               turn=0,result='' where id=?""",
+            (second,),
+        )
+        db.executemany(
+            "insert into events values(?,?,?,?)",
+            [
+                (first, 0, "done", 500.0),
+                (first, 1, "done", 250.0),
+                (second, 0, "done", 300.0),
+            ],
+        )
+    with service.ledger.connect() as db:
+        rows = service.ledger.rows(db)
+    assert [row["id"] for row in rows] == [second, first]
+    assert [item["id"] for item in service.listing("task")["items"]] == [
+        second,
+        first,
+    ]
+
+
+def test_migrate_preserves_rowid(isolated):
+    db_path = isolated / "ledger.sqlite"
+    old = sqlite3.connect(db_path)
+    old.executescript(
+        """
+        create table tasks(
+          id text primary key, request_id text unique not null, signature text not null,
+          agent text not null, title text not null, body text not null,
+          queued real not null, status text not null default 'queued',
+          turn integer not null default 0, answer text, cwd text, session text,
+          result text not null default ''
+        );
+        create table events(task text, turn integer, event text, occurred real, primary key(task,turn));
+        create table cursors(id text primary key, kind text, hashes text);
+        """
+    )
+    for rowid, key in ((9, "t_0000000000000009"), (3, "t_0000000000000003")):
+        old.execute(
+            """insert into tasks(rowid,id,request_id,signature,agent,title,body,queued,
+               status,turn,result) values(?,?,?,'sig','default','title','body',100.0,
+               'done',0,'')""",
+            (rowid, key, f"req-{rowid}"),
+        )
+    old.commit()
+    old.close()
+    ledger = Ledger(isolated)
+    with ledger.connect() as db:
+        got = {
+            row["id"]: row["rowid"]
+            for row in db.execute("select rowid,* from tasks").fetchall()
+        }
+        rows = [row["id"] for row in ledger.rows(db)]
+    assert got == {
+        "t_0000000000000009": 9,
+        "t_0000000000000003": 3,
+    }
+    assert rows == ["t_0000000000000009", "t_0000000000000003"]
+
+
+def test_listing_order_same_timestamp(service):
+    first = service.submit("A", "text", "tie-a")["id"]
+    second = service.submit("B", "text", "tie-b")["id"]
+    with service.ledger.transaction() as db:
+        db.execute(
+            "update tasks set queued=100,created=100,changed=100 where id in (?,?)",
+            (first, second),
+        )
+    assert [item["id"] for item in service.listing("task")["items"]] == [
+        second,
+        first,
+    ]
+    with service.ledger.transaction() as db:
+        db.execute(
+            "update tasks set status='done',result='' where id in (?,?)",
+            (first, second),
+        )
+        db.executemany(
+            "insert into events values(?,?,?,?)",
+            [(first, 0, "done", 200.0), (second, 0, "done", 200.0)],
+        )
+    assert [item["id"] for item in service.listing("task")["items"]] == [
+        second,
+        first,
+    ]
+
+
+def test_active_order_same_timestamp(service):
+    first = service.submit("A", "text", "active-tie-a")["id"]
+    second = service.submit("B", "text", "active-tie-b")["id"]
+    with service.ledger.transaction() as db:
+        db.execute("update tasks set queued=100 where id in (?,?)", (first, second))
+    assert [row["id"] for row in service.ledger.active()] == [first, second]
+
+
+def test_reject_newer_ledger(isolated):
+    root = isolated / "state"
+    root.mkdir(mode=0o700)
+    with closing(sqlite3.connect(root / "ledger.sqlite")) as db, db:
+        db.execute("pragma user_version=2")
+        db.execute("create table marker(value text)")
+    with pytest.raises(ValueError, match="ledger version"):
+        Ledger(root)
+    with closing(sqlite3.connect(root / "ledger.sqlite")) as db:
+        assert db.execute("pragma user_version").fetchone()[0] == 2
 
 
 def test_listing_order(service):

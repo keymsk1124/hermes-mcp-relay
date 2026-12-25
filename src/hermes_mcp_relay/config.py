@@ -6,10 +6,17 @@ import stat
 import tempfile
 import tomllib
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+)
 
 from .messages import CATALOG
 
@@ -22,6 +29,7 @@ class Strict(BaseModel):
 
 
 class Server(Strict):
+    name: str = Field(default="Hermes MCP Relay", min_length=1)
     host: str = Field(default="127.0.0.1", pattern=r"^[\w.:-]+$")
     port: int = Field(default=8765, ge=1, le=65535)
     public_url: str = ""
@@ -83,16 +91,53 @@ class Cron(Strict):
     agents: list[Profile] = []
 
 
-class Plugins(Strict):
-    plugins: list[str] = []
+class PluginEntry(Strict):
+    use: str
+    secrets: list[str] = []
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("use")
+    @classmethod
+    def reference(cls, value):
+        module, sep, factory = value.partition(":")
+        if (
+            not sep
+            or not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", module
+            )
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", factory)
+        ):
+            raise ValueError()
+        return value
+
+    @field_validator("secrets")
+    @classmethod
+    def secret_names(cls, value):
+        for name in value:
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) or name == "API_KEY":
+                raise ValueError()
+        if len(set(value)) != len(value):
+            raise ValueError()
+        return value
 
 
-class Checks(Plugins):
+class Checks(Strict):
     secrets: bool = True
 
 
 class Notify(Strict):
     method: Literal["none", "webhook", "apps_script"] = "none"
+
+
+class Log(Strict):
+    file: str = ""
+
+    @field_validator("file")
+    @classmethod
+    def path(cls, value):
+        if "\0" in value:
+            raise ValueError()
+        return value
 
 
 class Config(Strict):
@@ -101,12 +146,20 @@ class Config(Strict):
     agents: Agents = Agents()
     cron: Cron = Cron()
     checks: Checks = Checks()
-    inbox: Plugins = Plugins()
     notify: Notify = Notify()
+    log: Log = Log()
+    plugins: list[PluginEntry] = []
+    _messages: dict[str, str] = PrivateAttr(default_factory=dict)
 
     @property
     def msg(self):
-        return CATALOG[self.server.language]
+        return {**CATALOG[self.server.language], **self._messages}
+
+    def override_messages(self, values):
+        self._messages = dict(values)
+
+    def secret_names(self):
+        return tuple(dict.fromkeys(n for p in self.plugins for n in p.secrets))
 
     @property
     def scheduled(self):
@@ -126,7 +179,11 @@ def load(path):
         ) from None
 
 
-def credentials(path):
+def credentials(path, names=()):
+    for name in names:
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) or name == "API_KEY":
+            raise ValueError("secrets.env")
+    allowed = {"API_KEY", "NOTIFY_URL", "NOTIFY_KEY", *names}
     with os.fdopen(
         os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "r"
     ) as f:
@@ -142,11 +199,7 @@ def credentials(path):
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             name, sep, value = line.strip().partition("=")
-            if (
-                not sep
-                or name not in ("API_KEY", "NOTIFY_URL", "NOTIFY_KEY")
-                or name in values
-            ):
+            if not sep or name not in allowed or name in values:
                 raise ValueError("secrets.env")
             values[name] = value
         if not re.fullmatch(r"[A-Za-z0-9_-]{43,}", values.get("API_KEY", "")):
@@ -165,8 +218,8 @@ def init(path):
         f.write(f"API_KEY={secrets.token_urlsafe(32)}\nNOTIFY_URL=\nNOTIFY_KEY=\n")
 
 
-def rotate(env):
-    values, _ = credentials(env)
+def rotate(env, names=()):
+    values, _ = credentials(env, names)
     values["API_KEY"] = secrets.token_urlsafe(32)
     with tempfile.NamedTemporaryFile(dir=env.parent, mode="w", delete=False) as f:
         temp = Path(f.name)

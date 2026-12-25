@@ -9,12 +9,12 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
 
 from . import profiles
-from .messages import MARKER
 
 RUNNER = Path(__file__).with_name("runner.py")
 WAIT_LIMIT = 6 * 3600
@@ -58,7 +58,7 @@ def judge(cfg, row, result):
         return "failed", note + cfg.msg[reason] + (f"\n\n{text}" if text else "")
     lines = text.splitlines()
     outcome = "done"
-    if lines and lines[-1].strip() == MARKER:
+    if lines and lines[-1].strip() == cfg.msg["marker"]:
         outcome = "needs_reply"
         text = "\n".join(lines[:-1]).strip() or cfg.msg["question"]
     elif asked and text.endswith(("?", "？")):
@@ -84,8 +84,9 @@ def alive(lock):
 
 
 class Lane:
-    def __init__(self, cfg, ledger):
+    def __init__(self, cfg, ledger, stop_event=None):
         self.cfg = cfg
+        self.stop_event = stop_event or threading.Event()
         self.ledger = ledger
         self.work = ledger.root / "runs"
         self.work.mkdir(mode=0o700, exist_ok=True)
@@ -98,7 +99,7 @@ class Lane:
 
     def prompt(self, row):
         msg = self.cfg.msg
-        rules = msg["rules"].format(marker=MARKER)
+        rules = msg["rules"].format(marker=msg["marker"])
         if row["turn"]:
             return msg["resume"].format(rules=rules, answer=row["answer"])
         return msg["initial"].format(rules=rules, title=row["title"], body=row["body"])
@@ -158,7 +159,7 @@ class Lane:
         cwd = row["cwd"]
         if not cwd or not Path(cwd).is_dir():
             cwd = profiles.workdir(directory) if not reason else Path.home()
-        if not self.ledger.start(row, cwd):
+        if not self.ledger.start(row, cwd, self.stop_event):
             return
         if not reason:
             try:
@@ -225,6 +226,8 @@ class Lane:
         busy = {agent for _, agent in self.jobs.values()}
         busy |= {r["agent"] for r in rows if r["status"] == "running"}
         for row in rows:
+            if self.stop_event.is_set():
+                return
             try:
                 if row["status"] == "running":
                     if row["id"] not in self.jobs:

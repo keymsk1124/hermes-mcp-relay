@@ -68,7 +68,7 @@ def app(service, key):
                 raise ValueError(msg["invalid"]) from None
 
     mcp = Server(
-        "Hermes MCP Relay",
+        cfg.name,
         stateless_http=True,
         json_response=True,
         max_request_body_size=65536,

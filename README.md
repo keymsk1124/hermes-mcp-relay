@@ -32,7 +32,9 @@ uv run hermes-mcp-relay check
 uv run hermes-mcp-relay serve
 ```
 
-`check` checks settings, permissions, the Hermes executable and home, and plugin factories without starting an agent. An empty allow list exposes no agents. `check` warns if the list is empty or if `agents.default` or any entry in `cron.agents` is outside it. All commands accept `--config PATH`. State stays in `~/.local/state/hermes-mcp-relay`, shared across config paths. Run one server per account. For unattended operation, replace the absolute path placeholders in the [launchd plist](examples/hermes-mcp-relay.plist). Set `StandardErrorPath` to a log file in an existing directory the service account can write to. Set an absolute Hermes command if the service has a different PATH.
+`check` checks settings, permissions, the Hermes executable and home, and plugin factories and declarations without calling plugin `start` hooks, applying schema changes, or starting an agent. It creates no state directories, ledger, data directories, or log file. An empty allow list exposes no agents. `check` warns if the list is empty, if `agents.default` or any entry in `cron.agents` is outside it, or if a declared plugin secret is missing from `secrets.env` (it prints only the secret name, never values). All commands accept `--config PATH`. State stays in `~/.local/state/hermes-mcp-relay`, shared across config paths. Run one server per account.
+
+For unattended operation, replace the absolute path placeholders in the [launchd plist](examples/hermes-mcp-relay.plist). Set `StandardErrorPath` to a log file in an existing directory the service account can write to. Set an absolute Hermes command if the service has a different PATH. Load the service with `launchctl bootstrap gui/$(id -u) <plist>`, restart it with `launchctl kickstart -k gui/$(id -u)/local.hermes-mcp-relay`, and unload it with `launchctl bootout gui/$(id -u)/local.hermes-mcp-relay`. A graceful SIGTERM exits with status 0, so `KeepAlive` with `SuccessfulExit=false` does not restart the relay after a clean stop; `kickstart -k` explicitly starts it again.
 
 ## Connect a client
 
@@ -54,10 +56,11 @@ Hidden tasks can be managed only through the ledger API; there is no user-facing
 
 ## Configuration
 
-See [config.example.toml](config.example.toml). Unknown keys and wrong types are rejected. Restart after changes except for notification settings.
+See [config.example.toml](config.example.toml). Unknown keys and wrong types are rejected. The old `checks.plugins` and `inbox.plugins` keys are no longer accepted. Restart after changes except for notification settings and plugin secrets in `secrets.env`, which are reread on each `ctx.secret()` call.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `server.name` | `Hermes MCP Relay` | Server name returned by MCP `initialize` |
 | `server.host`, `server.port` | `127.0.0.1`, `8765` | HTTP listener |
 | `server.public_url` | empty | External origin, with scheme and optional port, no path or trailing slash. Used for Host and Origin checks |
 | `server.language` | `en` | `en` or `ja` for messages and prompt rules |
@@ -70,10 +73,12 @@ See [config.example.toml](config.example.toml). Unknown keys and wrong types are
 | `agents.turn_timeout_minutes` | `60` | Positive time limit per turn |
 | `cron.agents` | `[]` | Allowed profiles whose active scheduled jobs expose results and send events |
 | `checks.secrets` | `true` | Refuse likely credentials in submissions and replies |
-| `checks.plugins`, `inbox.plugins` | `[]` | Lists of `module:factory` strings |
 | `notify.method` | `none` | `none`, `webhook` or `apps_script` |
+| `log.file` | empty | Optional rotating log file (128 KiB × 3 backups) in addition to standard error |
 
-Use regular files for `config.toml` and `secrets.env`. The relay rejects symlinks for either file. Only the owner may write to `config.toml`. The service account must own `secrets.env`, with mode `0600`. Leave the values of `API_KEY`, `NOTIFY_URL` and `NOTIFY_KEY` unquoted.
+Plugins are configured with `[[plugins]]` entries. Each entry accepts `use = "module:factory"`, an optional `secrets` list, and an optional `[plugins.settings]` table passed unchanged to the factory. See [Plugins](#plugins).
+
+Use regular files for `config.toml` and `secrets.env`. The relay rejects symlinks for either file. Only the owner may write to `config.toml`. The service account must own `secrets.env`, with mode `0600`. Leave the values of `API_KEY`, `NOTIFY_URL`, `NOTIFY_KEY` and declared plugin secrets unquoted.
 
 From the repository root, run `uv run hermes-mcp-relay rotate-key` to replace the API key, then restart and update clients. The running server keeps the previous key until restart.
 
@@ -88,31 +93,71 @@ The first scan skips old events. Later scans recover up to 24 hours after downti
 
 To pause notifications and cancel pending retries, clear `NOTIFY_URL` or set `notify.method` to `none`. The relay rereads these settings about every two seconds, after any delivery in progress finishes. Leave the relay running and wait a minute before restoring the settings. The relay skips events during a pause it detects.
 
-The relay prints its local endpoint and operational warnings to standard error. Each delivery attempt logs the item ID, event and result code. Check for `rejected` (webhook) or `key` (Apps Script) when delivery stops. The relay omits request text, notification URLs and keys from delivery logs.
+The relay writes its listening endpoint, startup warnings, operational warnings and delivery attempts through its logger to standard error. When `log.file` is set, the same log records are also written to a rotating file (128 KiB per file, up to three backups). Log records can include item IDs, events, result codes, plugin names, profile names and exception types. Check for `rejected` (webhook) or `key` (Apps Script) when delivery stops. The relay omits request text, arguments, secret values, notification URLs and keys from logs.
 
 ## Plugins
 
-Install trusted modules in the relay's Python environment. See [two small examples](examples/relay_extensions.py) and the [protocols](src/hermes_mcp_relay/plugins.py). From the repository root, run `export PYTHONPATH="$PWD/examples"` in the shell used for `check` and `serve` to make `relay_extensions` importable. For a service, set `PYTHONPATH` to the absolute path of that trusted directory in its environment.
+Install trusted modules in the relay's Python environment. See the [example](examples/relay_extensions.py) and the [types](src/hermes_mcp_relay/plugins.py). From the repository root, run `export PYTHONPATH="$PWD/examples"` in the shell used for `check` and `serve` to make `relay_extensions` importable. For a service, set `PYTHONPATH` to the absolute path of that trusted directory in its environment.
 
-To enable both examples, edit the `plugins` entries in the existing `[checks]` and `[inbox]` sections of `config.toml`. `init` creates both sections. Repeating a section header makes the TOML invalid.
+Configure plugins with entries in the order they should load:
 
 ```toml
-[checks]
-plugins = ["relay_extensions:length_check"]
+[[plugins]]
+use = "relay_extensions:create"
+secrets = ["EXAMPLE_TOKEN"]
 
-[inbox]
-plugins = ["relay_extensions:inbox"]
+[plugins.settings]
+key = "value"
 ```
 
-A zero-argument factory returns a synchronous check `(agent, text) -> str | None` or an inbox. A check returns a refusal message or `None`. It sees title and body together or an answer, with an empty agent for inbox replies. Inboxes expose `prefix`, `questions()` yielding `Question(id, title, body)` and `answer(id, answer)`. IDs must start with that prefix. Prefixes cannot overlap each other, `t_` or `job-`. Store answers atomically at the source. The in-memory example resets on restart. Failure to read one source leaves other results available.
+`use` is a `module:factory` reference. The relay imports the module, calls the factory with a `Context`, and expects a `Plugin` back. Factories run during both `check` and `serve` and should not have side effects. The text of a `ValueError` from a factory is shown only when it looks like a configuration key (for example `plugins.settings`) and contains none of the non-empty values in `secrets.env`; anything else is replaced with a fixed error. Each plugin needs a unique `name` matching `^[a-z][a-z0-9_]{0,31}$`. A name that starts with another plugin's name followed by `_` is rejected (for example, `sample` and `sample_b` cannot be used together). The name is also its table prefix and directory name under `<state>/plugins/`. Entries are processed in the order written.
+
+`Plugin` fields:
+
+- `messages` overrides core human-facing message keys for the configured language, including `marker` (the reply marker). Keys must be existing core keys, and two plugins cannot override the same key. Keys used before plugins load (`init`, `rotate-key`, `paused`, `disabled`, `config`) cannot be overridden. When the default message has format fields, the replacement must have exactly the same fields; fieldless messages are never formatted and may contain braces. `marker` must be a non-empty single line without leading or trailing whitespace.
+- `checks` are synchronous `(agent, text) -> str | None` functions. They see title and body together or an answer, with an empty agent for inbox replies, and return a refusal message or `None`. If a check raises or exceeds its time limit, the task or reply is not accepted.
+- `inboxes` expose `prefix`, `questions()` yielding `Question(id, title, body)` and `answer(id, answer)`. IDs must start with that prefix. Prefixes cannot overlap each other, `t_` or `job-`. Store the answer and close the question atomically at the source. A source whose `questions()` raises (including `SystemExit`) or exceeds its time limit is reported in `attention`, and the other results are still returned. When `answer()` exceeds its time limit the answer may already be stored, so `error` says that this could not be confirmed instead of reporting a failure.
+- `workers` are `Worker(every, fn)` entries. Each runs on its own thread and runs immediately after startup; after a call finishes the next waits `every` seconds. Exceptions, including `SystemExit`, log only the exception type and the worker continues on its next interval.
+- `schema(db)` runs in one transaction right after the ledger opens (after the state directories are prepared). It may create, alter or drop only tables, indexes, views and triggers whose name and target table (`tbl_name`) start with `<name>_`. `executescript()`, `commit()`, transaction statements and pragmas that set a value are rejected while schema runs. Pragmas that only read, such as `table_info`, are allowed. Changing any other table, index, view or trigger or `user_version`, changing `row_factory` or `text_factory` on `db`, or closing `db` rolls back all schema changes and exits with a configuration error. Changes are found by plain snapshot comparison, not SQL `LIKE`. Changes to rows in the relay's own tables are neither detected nor prevented, because plugins run in the relay process.
+- `start` runs in order after the listener socket and ledger lock are acquired and before MCP accepts requests. It normally has no time limit, and the relay does not continue until it returns. A plugin whose `start` fails must clean up anything it acquired itself because its own `stop` is not called; already-started plugins are stopped in reverse order and the relay exits. When a signal arrives during a `start`, the relay waits up to 3 seconds for that `start` to finish. It skips the remaining starts and stops the plugins whose starts completed, including one that completed during this wait, in reverse order. For a `start` that does not finish in time or fails, the relay logs the plugin name and exception type and does not call that plugin's `stop`.
+- `stop` runs in reverse order on shutdown, including SIGTERM and SIGINT. Each plugin's `start` and `stop` run on one thread dedicated to that plugin, so `stop` can close a SQLite connection that `start` opened. `create`, `schema`, `checks`, inboxes and `workers` run on other threads. Exceptions (including `SystemExit`) are logged and remaining plugins still stop. Shutdown first stops accepting MCP requests, then stops new lane turns, notifications and plugin workers, then calls plugin `stop` hooks in reverse order.
+- `tools`, `turns` and `destinations` are reserved for later versions; leave `turns` unset and `tools` and `destinations` empty. Any value is rejected before startup.
+
+`Context` provides `settings`, `data_dir` (`<state>/plugins/<name>`, mode `0700`), `profiles`, `tasks` (the ledger API), `secret(name)` and `check_secrets(text)`. `ctx.data_dir` and `ctx.tasks` are unavailable during `create` and raise an error there; directories are created by `serve` after the lock is taken and before schema runs. `ctx.secret(name)` accepts only names declared in that plugin's `secrets` list; declaring or requesting `API_KEY` is rejected. All declared plugin secret names are accepted when parsing `secrets.env`, while each plugin can still read only its own declarations. A declared secret missing from `secrets.env` returns an empty string (and `check` warns with the name only). It reads `secrets.env` on every call, so replacing a declared secret takes effect without restart. `ctx.check_secrets(text)` raises `Refuse` when the core secret check refuses the text.
+
+The relay waits for plugin calls within these limits:
+
+| Call | Limit |
+| --- | --- |
+| Each function in `checks`, and `questions()` and `answer()` of an inbox | 3 seconds per call. After a signal, all of them together have until 3 seconds after the signal |
+| `start` | None. 3 seconds once a signal has arrived |
+| `stop` | 3 seconds per call |
+| `create`, `schema`, `workers` | None |
+
+When a call exceeds its limit the relay only stops waiting. The call itself keeps running and can overlap with later calls.
+
+On the first SIGTERM or SIGINT the relay waits up to 3 seconds to finish MCP requests and up to 3 seconds in total for the lane, notification and worker threads, and then calls plugin `stop` hooks. If a plugin holds a `ctx.tasks` transaction for a long time, a request waiting to write to the ledger can extend the MCP part to about 15 seconds. A second signal exits immediately with status 1. A graceful signal shutdown exits with status 0.
+
+The in-memory inbox example resets on restart. Plugin code runs in the relay process with the same privileges and is not isolated; inspect plugins before installing them.
 
 ## Security and execution
 
-The relay uses its own SQLite ledger and the Hermes CLI. Each agent handles one relay turn at a time. Different agents can run concurrently. The relay commits the start before launching and never automatically repeats an interrupted turn. Check for partial effects before creating another task. Waiting for cron cannot prevent a new job from starting later.
+The relay uses its own SQLite ledger and the Hermes CLI. Each agent handles one relay turn at a time. Different agents can run concurrently. The relay commits the start before launching and never automatically repeats an interrupted turn. Check for partial effects before creating another task. Waiting for cron cannot prevent a new job from starting later. After SIGTERM or SIGINT the relay starts no queued task. A task that was waiting for the ledger lock also stays `queued` and runs after the next start. The relay stops accepting requests, stops the lane, notification and worker threads, and then calls plugin `stop` hooks in reverse order.
 
-Request text travels over stdin. The relay passes only the `HOME` and `LANG` environment variables to Hermes, plus `HERMES_HOME` for a custom home. The ledger retains plaintext requests, replies and results. Request IDs are stored as SHA-256 hashes. Hermes may retain conversations or send data to model providers. The secret check is heuristic. Read [SECURITY.md](SECURITY.md) before enabling remote access.
+Request text travels over stdin. The relay passes only the `HOME` and `LANG` environment variables to Hermes, plus `HERMES_HOME` for a custom home. The ledger retains plaintext requests, replies and results. Request IDs are stored as SHA-256 hashes. The relay reads all of `secrets.env`, including plugin secrets, at startup, in the notification loop about every two seconds, on each `ctx.secret()` call and when checking the text of a factory's `ValueError`. Plugin secrets are not added to Hermes's environment. Hermes may retain conversations or send data to model providers. The secret check is heuristic. Read [SECURITY.md](SECURITY.md) before enabling remote access.
 
 A version 0 ledger is migrated automatically when the relay starts. After migration, do not use the ledger with versions from before this change: an older version would accept a retry with the same `request_id` as a new request.
+
+## Development
+
+```sh
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest -q
+```
+
+The test that repeats SIGTERM right after startup 60 times is marked `slow` and is excluded by default. Run only that test with `uv run pytest -q -m slow`, or everything with `uv run pytest -q -m "slow or not slow"`.
 
 ## Limitations
 

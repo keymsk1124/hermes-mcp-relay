@@ -14,10 +14,13 @@ def digest(value):
 class Service:
     def __init__(self, cfg, ledger, extensions):
         self.cfg = cfg
-        self.msg = cfg.msg
         self.ledger = ledger
         self.extensions = extensions
         self.inbox_lock = Lock()
+
+    @property
+    def msg(self):
+        return self.cfg.msg
 
     def agents(self):
         agents = []
@@ -199,7 +202,7 @@ class Service:
                             raise Refuse(self.msg["source"])
                         if not any(q["id"] == key for q in questions):
                             raise Refuse(self.msg["reply"])
-                        source.answer(key, answer)
+                        self.extensions.answer(source, key, answer)
                     except Refuse:
                         raise
                     except Exception:  # noqa: BLE001

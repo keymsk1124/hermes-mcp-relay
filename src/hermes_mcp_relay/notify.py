@@ -91,8 +91,11 @@ class Notifier:
             """)
 
     def destination(self):
-        method = config.load(self.path).notify.method
-        values, changed = config.credentials(self.path.with_name("secrets.env"))
+        fresh = config.load(self.path)
+        method = fresh.notify.method
+        values, changed = config.credentials(
+            self.path.with_name("secrets.env"), fresh.secret_names()
+        )
         return delivery.destination(method, values), max(
             self.path.stat().st_mtime, changed
         )
