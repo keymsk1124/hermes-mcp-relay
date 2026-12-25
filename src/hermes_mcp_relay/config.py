@@ -89,6 +89,7 @@ class Agents(Strict):
 
 class Cron(Strict):
     agents: list[Profile] = []
+    silent_texts: list[str] = []
 
 
 class PluginEntry(Strict):
@@ -140,6 +141,10 @@ class Log(Strict):
         return value
 
 
+class Tools(Strict):
+    builtin: bool = True
+
+
 class Config(Strict):
     server: Server = Server()
     hermes: Hermes = Hermes()
@@ -148,6 +153,7 @@ class Config(Strict):
     checks: Checks = Checks()
     notify: Notify = Notify()
     log: Log = Log()
+    tools: Tools = Tools()
     plugins: list[PluginEntry] = []
     _messages: dict[str, str] = PrivateAttr(default_factory=dict)
 

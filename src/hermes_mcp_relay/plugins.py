@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import logging
 import math
@@ -13,14 +14,16 @@ from pathlib import Path
 from queue import SimpleQueue
 from string import Formatter
 from types import MappingProxyType
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 from . import config, profiles
 from .messages import CATALOG, Refuse
+from .tools import BUILTIN_TOOL_NAMES, audit, result_id, result_kind
 
 LOG = logging.getLogger(__name__)
 PLUGIN_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 PLUGIN_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 PLUGIN_TIMEOUT = 3.0
 # These take an argument but only read. Any other pragma with one sets a value.
 READ_PRAGMAS = frozenset(
@@ -56,9 +59,69 @@ class Question:
 
 class Inbox(Protocol):
     prefix: str
+    checked: bool
 
     def questions(self) -> Iterable[Question]: ...
-    def answer(self, id: str, answer: str) -> None: ...
+    def answer(self, id: str, answer: str) -> str | None: ...
+
+
+class CronItem(TypedDict):
+    id: str
+    kind: str
+    agent_id: str
+    title: str
+    status: str
+    body: str
+    last_run: str | None
+    next_run: str | None
+
+
+class Inboxes:
+    """All registered inbox sources, shared by the service and plugin tools."""
+
+    def __init__(self, extensions):
+        self._extensions = extensions
+        self._lock = threading.RLock()
+
+    def matches(self, key):
+        return isinstance(key, str) and any(
+            key.startswith(prefix) for prefix in self._extensions.sources
+        )
+
+    def questions(self, issues, only=None):
+        with self._lock:
+            yield from self._extensions.questions(issues, only)
+
+    def answer(self, key, answer):
+        ext = self._extensions
+        prefix = next(
+            (
+                prefix
+                for prefix in ext.sources
+                if isinstance(key, str) and key.startswith(prefix)
+            ),
+            None,
+        )
+        if prefix is None:
+            raise Refuse(ext.cfg.msg["reply"])
+        source = ext.sources[prefix]
+        with self._lock:
+            ext.check("", answer, secrets=source.checked)
+            try:
+                issues = {}
+                questions = list(ext.questions(issues, key))
+                if issues:
+                    raise Refuse(ext.cfg.msg["source"])
+                if not any(q["id"] == key for q in questions):
+                    raise Refuse(ext.cfg.msg["reply"])
+                result = ext.answer(source, key, answer)
+                if result is not None and not isinstance(result, str):
+                    raise ValueError()
+            except Refuse:
+                raise
+            except Exception:  # noqa: BLE001
+                raise Refuse(ext.cfg.msg["source"]) from None
+        return "done" if result is None else result
 
 
 @dataclass(frozen=True)
@@ -190,7 +253,7 @@ def _validate_message(cfg, key, value):
 
 
 class Context:
-    def __init__(self, cfg, config_path, root, tasks, entry):
+    def __init__(self, cfg, config_path, root, tasks, entry, extensions):
         self._cfg = cfg
         self._config_path = Path(config_path)
         self._declared = frozenset(entry.secrets)
@@ -199,6 +262,7 @@ class Context:
         self._data_dir = None
         self._ready = False
         self._tasks = tasks
+        self._extensions = extensions
         self.profiles = profiles.Profiles(cfg)
 
     @property
@@ -212,6 +276,32 @@ class Context:
         if not self._ready:
             raise RuntimeError("plugins.context")
         return self._tasks
+
+    @property
+    def inbox(self):
+        if not self._ready:
+            raise RuntimeError("plugins.context")
+        return self._extensions.inboxes
+
+    def cron(self, issues=None):
+        return self._extensions.cron_items(issues)
+
+    async def run(self, label, fn, *args):
+        try:
+            result = await self._extensions.call_plugin_tool(fn, *args)
+        except Refuse as error:
+            audit(label, "error")
+            return {"error": str(error)}
+        except KeyboardInterrupt:
+            raise
+        except BaseException as error:  # noqa: BLE001
+            audit(label, type(error).__name__)
+            return {"error": self._cfg.msg["unavailable"]}
+        if not isinstance(result, dict):
+            audit(label, "TypeError")
+            return {"error": self._cfg.msg["unavailable"]}
+        audit(label, result_kind(result), result_id(result))
+        return result
 
     def secret(self, name):
         if not isinstance(name, str) or name == "API_KEY" or name not in self._declared:
@@ -309,6 +399,8 @@ class Extensions:
         self.checks: list[TextCheck] = []
         self.sources: dict[str, Inbox] = {}
         self.contexts: list[Context] = []
+        self.tool_fns: dict[str, Callable] = {}
+        self.inboxes = Inboxes(self)
         path = path or Path.home() / ".config/hermes-mcp-relay/config.toml"
         root = root or Path.home() / ".local/state/hermes-mcp-relay"
         self.root = Path(root)
@@ -320,7 +412,7 @@ class Extensions:
         names = set()
         plugins_root = self.root / "plugins"
         for entry in cfg.plugins:
-            context = Context(cfg, path, root, self._tasks, entry)
+            context = Context(cfg, path, root, self._tasks, entry, self)
             factory = _factory(entry.use)
             try:
                 plugin = factory(context)
@@ -359,6 +451,7 @@ class Extensions:
                 self.checks.append(check)
             for inbox in plugin.inboxes:
                 prefix = getattr(inbox, "prefix", None)
+                checked = getattr(inbox, "checked", None)
                 if (
                     not isinstance(prefix, str)
                     or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,32}", prefix)
@@ -368,6 +461,8 @@ class Extensions:
                     )
                 ):
                     raise ValueError("plugins.inboxes.prefix")
+                if not isinstance(checked, bool):
+                    raise ValueError("plugins.inboxes")  # noqa: TRY004
                 questions = getattr(inbox, "questions", None)
                 answer = getattr(inbox, "answer", None)
                 if not callable(questions) or not callable(answer):
@@ -375,6 +470,17 @@ class Extensions:
                 _signature(questions, key="plugins.inboxes")
                 _signature(answer, "", "", key="plugins.inboxes")
                 self.sources[prefix] = inbox
+            for fn in plugin.tools:
+                name = getattr(fn, "__name__", None)
+                if (
+                    not callable(fn)
+                    or not isinstance(name, str)
+                    or not TOOL_NAME.fullmatch(name)
+                    or name in self.tool_fns
+                    or (cfg.tools.builtin and name in BUILTIN_TOOL_NAMES)
+                ):
+                    raise ValueError("plugins.tools")
+                self.tool_fns[name] = fn
             self.plugins.append(plugin)
             self._threads[plugin.name] = _PluginThread()
             self.contexts.append(context)
@@ -397,8 +503,6 @@ class Extensions:
         ):
             if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
                 raise ValueError(key)  # noqa: TRY004
-        if plugin.tools:
-            raise ValueError("plugins.tools")
         if plugin.turns is not None:
             raise ValueError("plugins.turns")
         if plugin.destinations:
@@ -526,10 +630,11 @@ class Extensions:
         except BaseException:  # noqa: BLE001
             raise ValueError() from None
 
-    def check(self, agent, text):
+    def check(self, agent, text, *, secrets=True):
         if not text.strip() or "\0" in text:
             raise Refuse(self.cfg.msg["invalid"])
-        check_secrets(self.cfg, text)
+        if secrets:
+            check_secrets(self.cfg, text)
         for check in self.checks:
             refusal = self._call(lambda check=check: check(agent, text))
             if refusal is not None:
@@ -539,10 +644,74 @@ class Extensions:
 
     def answer(self, source, key, answer):
         try:
-            self._call(lambda: source.answer(key, answer))
+            return self._call(lambda: source.answer(key, answer))
         except CallTimeout:
             # The source may have stored the answer, or may still do so.
             raise Refuse(self.cfg.msg["unconfirmed"]) from None
+
+    def cron_items(self, issues=None):
+        for agent in self.cfg.scheduled:
+            try:
+                if profiles.exists(self.cfg, agent):
+                    yield from profiles.cron(self.cfg, agent)
+            except profiles.READ_ERRORS:
+                if issues is not None:
+                    issues["cron/" + agent] = self.cfg.msg["profile"]
+                else:
+                    LOG.warning("cron unavailable %s", agent)
+
+    def _check_deadline(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise CallTimeout()
+
+    async def run_in_thread(self, fn):
+        self._check_deadline()
+        call = _Call(fn)
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        def work():
+            call.run()
+
+            def finish():
+                if future.done():
+                    return
+                if call._error is not None:
+                    future.set_exception(call._error)
+                else:
+                    future.set_result(call._value)
+
+            try:
+                loop.call_soon_threadsafe(finish)
+            except RuntimeError:
+                # The event loop closed after the caller stopped waiting.
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+        try:
+            while not future.done():
+                self._check_deadline()
+                await asyncio.wait((future,), timeout=0.05)
+            return await future
+        except BaseException:
+            if not future.done():
+                future.cancel()
+            raise
+
+    async def call_plugin_tool(self, fn, *args, **kwargs):
+        if inspect.iscoroutinefunction(fn):
+            self._check_deadline()
+            task = asyncio.create_task(fn(*args, **kwargs))
+            try:
+                while not task.done():
+                    self._check_deadline()
+                    await asyncio.wait((task,), timeout=0.05)
+                return await task
+            except BaseException:
+                if not task.done():
+                    task.cancel()
+                raise
+        return await self.run_in_thread(lambda: fn(*args, **kwargs))
 
     def questions(self, issues, only=None):
         for prefix, source in self.sources.items():

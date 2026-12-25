@@ -1,3 +1,4 @@
+import asyncio
 import json
 import secrets
 import socket
@@ -444,6 +445,7 @@ def test_duplicate_inbox_prefix(isolated, monkeypatch):
         class Box:
             def __init__(self, prefix):
                 self.prefix = prefix
+                self.checked = True
 
             def questions(self):
                 return []
@@ -482,7 +484,6 @@ def test_duplicate_inbox_prefix(isolated, monkeypatch):
 @pytest.mark.parametrize(
     ("field", "key"),
     [
-        ("tools", "plugins.tools"),
         ("turns", "plugins.turns"),
         ("destinations", "plugins.destinations"),
     ],
@@ -962,7 +963,9 @@ def test_each_plugin_reads_only_its_declared_secret(isolated, monkeypatch):
         second.secret("ALPHA_TOKEN")
 
 
-@pytest.mark.parametrize("mode", ["data_dir", "str", "path", "tasks"], ids=lambda m: m)
+@pytest.mark.parametrize(
+    "mode", ["data_dir", "str", "path", "tasks", "inbox"], ids=lambda m: m
+)
 def test_create_cannot_use_data_dir_or_tasks(isolated, monkeypatch, mode):
     mod = module(
         isolated,
@@ -981,6 +984,8 @@ def test_create_cannot_use_data_dir_or_tasks(isolated, monkeypatch, mode):
                 Path(ctx.data_dir)
             elif mode == "tasks":
                 ctx.tasks.transaction()
+            elif mode == "inbox":
+                ctx.inbox.questions({})
             return Plugin(name="sample_context_use")
         """,
     )
@@ -1344,6 +1349,7 @@ def test_start_failing_after_signal_is_a_normal_shutdown(isolated, monkeypatch, 
 class Box:
     def __init__(self, prefix, questions=None, answer=None):
         self.prefix = prefix
+        self.checked = True
         self._questions = questions
         self._answer = answer
 
@@ -1475,6 +1481,7 @@ def test_invalid_message_override(isolated, monkeypatch, key, value):
         ("excluded", "{agent} is outside {key}"),
         ("marker", "[[CUSTOM]]"),
         ("ok", "Checked normally."),
+        ("unknown", "Unknown argument."),
     ],
 )
 def test_valid_message_override(isolated, monkeypatch, key, value):
@@ -1642,6 +1649,7 @@ def test_malformed_plugin_fields_are_config_errors(isolated, monkeypatch, mode, 
             if ctx.settings["mode"] == "answer":
                 class Box:
                     prefix = "ask-"
+                    checked = True
 
                     def questions(self):
                         return []
@@ -1836,3 +1844,184 @@ def test_malformed_plugin_is_cli_config_error(isolated, monkeypatch):
     assert result.returncode != 0
     assert "plugins.workers" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def sample_tool(name):
+    def tool(value: str = "") -> dict:
+        """Sample tool."""
+        return {"value": value}
+
+    tool.__name__ = name
+    return tool
+
+
+def test_plugin_tools_validation_and_duplicates(isolated, monkeypatch):
+    first = sample_tool("sample_tool")
+    second = sample_tool("sample_tool")
+    with pytest.raises(ValueError, match="plugins.tools"):
+        make_extensions(
+            isolated,
+            monkeypatch,
+            Plugin(name="sample_first", tools=[first]),
+            Plugin(name="sample_second", tools=[second]),
+        )
+    with pytest.raises(ValueError, match="plugins.tools"):
+        make_extensions(
+            isolated,
+            monkeypatch,
+            Plugin(name="sample_same", tools=[first, second]),
+        )
+    get_result = sample_tool("get_result")
+    monkeypatch.setitem(
+        globals(),
+        "sample_tool_plugin",
+        lambda ctx: Plugin(name="sample_tool", tools=[get_result]),
+    )
+    with pytest.raises(ValueError, match="plugins.tools"):
+        Extensions(
+            config.Config(plugins=[{"use": f"{__name__}:sample_tool_plugin"}]),
+            root=isolated / "state",
+        )
+    cfg = config.Config(
+        tools={"builtin": False},
+        plugins=[{"use": f"{__name__}:sample_tool_plugin"}],
+    )
+    extensions = Extensions(cfg, root=isolated / "state")
+    assert list(extensions.tool_fns) == ["get_result"]
+    monkeypatch.setitem(
+        globals(),
+        "sample_bad_tool_plugin",
+        lambda ctx: Plugin(name="sample_bad_tool", tools=[object()]),
+    )
+    with pytest.raises(ValueError, match="plugins.tools"):
+        Extensions(
+            config.Config(plugins=[{"use": f"{__name__}:sample_bad_tool_plugin"}]),
+            root=isolated / "state",
+        )
+    monkeypatch.setitem(
+        globals(),
+        "sample_bad_tools_plugin",
+        lambda ctx: Plugin(name="sample_bad_tools", tools=None),
+    )
+    with pytest.raises(ValueError, match="plugins.tools"):
+        Extensions(
+            config.Config(plugins=[{"use": f"{__name__}:sample_bad_tools_plugin"}]),
+            root=isolated / "state",
+        )
+
+
+def test_context_inbox_and_cron(isolated, monkeypatch):
+    class Box:
+        prefix = "note-"
+        checked = True
+
+        def questions(self):
+            return [Question("note-1", "title", "body")]
+
+        def answer(self, id, answer):
+            return "saved"
+
+    monkeypatch.setitem(
+        globals(),
+        "sample_context_plugin",
+        lambda ctx: Plugin(name="sample_context", inboxes=[Box()]),
+    )
+    cfg = config.Config(
+        agents={"allow": ["default"]},
+        cron={"agents": ["default"]},
+        plugins=[{"use": f"{__name__}:sample_context_plugin"}],
+    )
+    cron = cfg.hermes.root / "cron"
+    cron.mkdir()
+    (cron / "jobs.json").write_text(
+        json.dumps({"jobs": [{"id": "123456abcdef", "name": "Job"}]})
+    )
+    extensions = Extensions(cfg, root=isolated / "state")
+    ctx = extensions.contexts[0]
+    issues = {}
+    questions = list(ctx.inbox.questions(issues))
+    assert [q["id"] for q in questions] == ["note-1"]
+    assert issues == {}
+    assert ctx.inbox.answer("note-1", "value") == "saved"
+    items = list(ctx.cron())
+    assert [(item["id"], item["title"]) for item in items] == [
+        ("job-123456abcdef", "Job")
+    ]
+
+
+def test_context_run_results_thread_and_audit(isolated, monkeypatch, caplog):
+    extensions = make_extensions(isolated, monkeypatch, Plugin(name="sample_run"))
+    ctx = extensions.contexts[0]
+    main_thread = threading.get_ident()
+    threads = []
+
+    def success(value):
+        threads.append(threading.get_ident())
+        return {
+            "id": "t_" + "a" * 16,
+            "status": "done",
+            "value": value,
+        }
+
+    def refuse(value):
+        raise Refuse("safe refusal")
+
+    def fail(value):
+        raise RuntimeError("private_failure_detail")
+
+    with caplog.at_level("INFO", logger="hermes_mcp_relay.tools"):
+        result = asyncio.run(ctx.run("sample_ok", success, "private-argument"))
+        refused = asyncio.run(ctx.run("sample_refuse", refuse, "private-argument"))
+        failed = asyncio.run(ctx.run("sample_fail", fail, "private-argument"))
+    assert result["value"] == "private-argument"
+    assert result["id"] == "t_" + "a" * 16
+    assert refused == {"error": "safe refusal"}
+    assert failed == {"error": EN["unavailable"]}
+    assert threads and threads[0] != main_thread
+    log = caplog.text
+    assert "tool sample_ok done t_aaaaaaaaaaaaaaaa" in log
+    assert "tool sample_refuse error -" in log
+    assert "tool sample_fail RuntimeError -" in log
+    for secret in ("private_failure_detail", "private-argument", "safe refusal"):
+        assert secret not in log
+
+
+def test_context_run_respects_deadline(isolated, monkeypatch):
+    extensions = make_extensions(isolated, monkeypatch, Plugin(name="sample_run"))
+    ctx = extensions.contexts[0]
+    called = []
+
+    def work():
+        called.append(True)
+        return {"id": "t_" + "a" * 16}
+
+    extensions.deadline = time.monotonic() - 1
+    assert asyncio.run(ctx.run("sample_deadline", work)) == {"error": EN["unavailable"]}
+    assert called == []
+    started = time.monotonic()
+    extensions.deadline = time.monotonic() + 0.1
+
+    def slow():
+        time.sleep(2)
+        return {"id": "t_" + "a" * 16}
+
+    assert asyncio.run(ctx.run("sample_slow", slow)) == {"error": EN["unavailable"]}
+    assert time.monotonic() - started < 1
+
+
+def test_inbox_requires_checked(isolated, monkeypatch):
+    class Box:
+        prefix = "ask-"
+
+        def questions(self):
+            return []
+
+        def answer(self, id, answer):
+            return None
+
+    with pytest.raises(ValueError, match="plugins.inboxes"):
+        make_extensions(
+            isolated,
+            monkeypatch,
+            Plugin(name="sample_checked", inboxes=[Box()]),
+        )
