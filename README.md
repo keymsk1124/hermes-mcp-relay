@@ -48,9 +48,9 @@ The HTTP request body is limited to 65,536 bytes. A task title can contain up to
 
 Tasks move from `queued` to `running`, then `needs_reply`, `done`, `failed` or `cancelled`. Replies queue a new turn. The prompt asks the agent to end questions with a line containing only `[[NEEDS_REPLY]]`. A missing session ID prevents resumption. Detected blocked actions appear above the answer.
 
-Tasks can move to `cancelled` from `queued`, `running` or `needs_reply` only through the ledger API. The standard tools and CLI provide no way to cancel a task. Cancelled tasks are not notified.
+Tasks can move to `cancelled` from `queued`, `running` or `needs_reply` only through the ledger API. The standard tools and CLI provide no way to cancel a task. Cancelled tasks are not notified. Cancelling a running task does not stop its CLI; the next task for the same agent does not start until that CLI exits.
 
-Hidden tasks can be managed only through the ledger API; there is no user-facing way to hide a task. Hidden tasks still count toward `agents.max_pending`, and queued hidden tasks are still executed. If a hidden task is running, `list_agents` reports the agent as `idle`. Hidden tasks are omitted from listings, results, replies and notifications.
+Hidden tasks can be managed only through the ledger API; there is no user-facing way to hide a task. Hidden tasks still count toward `agents.max_pending`, and queued hidden tasks are still executed. If a hidden task is running, `list_agents` reports the agent as `idle`, except that it reports `running` while one of the agent's scheduled jobs is running. Hidden tasks are omitted from listings, results, replies and notifications.
 
 ## Configuration
 

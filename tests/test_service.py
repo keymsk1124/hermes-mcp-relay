@@ -920,6 +920,37 @@ def test_hidden_queued_counts_and_runs(service, monkeypatch):
     assert launched == [key]
 
 
+def test_start_finish_hide_update_changed(service):
+    key = service.submit("title", "text", "changed-updates")["id"]
+    with service.ledger.transaction() as db:
+        db.execute("update tasks set changed=1 where id=?", (key,))
+    row = next(row for row in service.ledger.active() if row["id"] == key)
+    assert service.ledger.start(row, Path.home()) == 1
+    with service.ledger.connect() as db:
+        after_start = dict(
+            db.execute("select status,changed from tasks where id=?", (key,)).fetchone()
+        )
+    assert after_start["status"] == "running" and after_start["changed"] > 1
+    with service.ledger.transaction() as db:
+        db.execute("update tasks set changed=2 where id=?", (key,))
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, key, "done", "finished")
+    with service.ledger.connect() as db:
+        after_finish = dict(
+            db.execute("select status,changed from tasks where id=?", (key,)).fetchone()
+        )
+    assert after_finish["status"] == "done" and after_finish["changed"] > 2
+    with service.ledger.transaction() as db:
+        db.execute("update tasks set changed=3 where id=?", (key,))
+    with service.ledger.transaction() as db:
+        service.ledger.hide(db, [key])
+    with service.ledger.connect() as db:
+        after_hide = dict(
+            db.execute("select hidden,changed from tasks where id=?", (key,)).fetchone()
+        )
+    assert after_hide["hidden"] == 1 and after_hide["changed"] > 3
+
+
 def test_cancelled_running_task_blocks_same_agent(service, isolated):
     first = service.submit("slow", "long-running", "lane-cancel-1")["id"]
     second = service.submit("quick", "normal", "lane-cancel-2")["id"]
@@ -944,6 +975,24 @@ def test_cancelled_running_task_blocks_same_agent(service, isolated):
                 "select status from tasks where id=?", (first,)
             ).fetchone()[0]
             assert status == "cancelled"
+        first_process, _ = worker.jobs[first]
+        first_process.stdin.close()
+        deadline = time.monotonic() + 5
+        while first_process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert first_process.poll() is not None
+        deadline = time.monotonic() + 5
+        while (
+            service.result(second)["status"] != "done" and time.monotonic() < deadline
+        ):
+            worker.cycle()
+            time.sleep(0.02)
+        assert service.result(second)["status"] == "done"
+        assert service.result(second)["body"] == "complete"
+        assert (isolated / "calls").read_text().splitlines() == [
+            "default --source",
+            "default --source",
+        ]
     finally:
         processes = [process for process, _ in worker.jobs.values()]
         for process in processes:

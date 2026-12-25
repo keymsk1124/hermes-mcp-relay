@@ -45,8 +45,9 @@ class Ledger:
                     db.execute(f"pragma user_version = {SCHEMA_VERSION}")
 
     def migrate(self, db):
-        # Overwrite pages freed by dropping the old table so plaintext
-        # request_ids do not remain in the file after migration.
+        # Overwrite pages freed by dropping the old table. Fragments of old
+        # plaintext request_ids can still remain in unused parts of pages that
+        # earlier versions reused (for example cursors pages).
         db.execute("pragma secure_delete = on")
         db.execute(
             """create table if not exists events(
