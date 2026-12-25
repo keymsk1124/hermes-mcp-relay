@@ -139,6 +139,29 @@ class Notifier:
 
     def _init_store(self):
         if not self.destinations:
+            if not self.store.exists():
+                return
+            with closing(
+                sqlite3.connect(self.store, timeout=BUSY_TIMEOUT, isolation_level=None)
+            ) as db:
+                version = db.execute("pragma user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:
+                    raise ValueError("notify version")
+                if version < SCHEMA_VERSION:
+                    return
+                db.execute("begin immediate")
+                try:
+                    version = db.execute("pragma user_version").fetchone()[0]
+                    if version > SCHEMA_VERSION:
+                        raise ValueError("notify version")
+                    if version >= SCHEMA_VERSION:
+                        db.execute("delete from notices")
+                        db.execute("delete from window")
+                    db.execute("commit")
+                except BaseException:
+                    if db.in_transaction:
+                        db.execute("rollback")
+                    raise
             return
         with closing(
             sqlite3.connect(self.store, timeout=BUSY_TIMEOUT, isolation_level=None)
@@ -371,7 +394,7 @@ class Notifier:
                     db.commit()
                 return
             if not enabled:
-                start = now
+                start = max(now, time.time())
                 db.execute(
                     "update window set enabled=1,start=? where destination=?",
                     (start, name),

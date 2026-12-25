@@ -549,6 +549,49 @@ def test_builtin_destination_errors_use_configured_secret_names(isolated):
         extensions.destinations["ops_webhook"].target()
 
 
+def test_apps_script_errors_use_configured_secret_names(isolated):
+    path, env = setup_config(
+        isolated, write_apps_script("ops_apps_script", "APPS_URL", "APPS_KEY")
+    )
+    api = config.credentials(env)[0]["API_KEY"]
+    now = int(time.time()) + 100
+    set_values(
+        env,
+        api,
+        {
+            "APPS_URL": "http://secret-host.invalid/private",
+            "APPS_KEY": "value",
+        },
+        now,
+    )
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    with pytest.raises(ValueError, match="^APPS_URL$"):
+        extensions.destinations["ops_apps_script"].target()
+    set_values(env, api, {"APPS_URL": URL, "APPS_KEY": ""}, now)
+    with pytest.raises(ValueError, match="^APPS_KEY$"):
+        extensions.destinations["ops_apps_script"].target()
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["name = 123", "url_secret = true", "key_secret = []"],
+)
+def test_builtin_destination_rejects_invalid_setting_types(isolated, setting):
+    path, _ = setup_config(
+        isolated,
+        f"""
+[[plugins]]
+use = "hermes_mcp_relay.destinations:webhook"
+secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
+[plugins.settings]
+{setting}
+""",
+    )
+    with pytest.raises(ValueError, match="plugins.settings"):
+        Extensions(config.load(path), path=path, root=isolated / "state")
+
+
 @pytest.mark.parametrize("use", ["webhook", "apps_script"])
 def test_empty_url_still_checks_key_declaration(isolated, use):
     path, _ = setup_config(
@@ -737,6 +780,58 @@ def test_slow_send_uses_completion_time_for_backoff(isolated, monkeypatch):
     clock[0] = now + 51
     worker.tick(now + 51)
     assert calls == [TASK, TASK]
+
+
+def test_resume_cutoff_uses_actual_time_after_slow_destination(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    plugins = (
+        write_fake_plugin(mod, log, "alpha")
+        + "\n"
+        + write_fake_plugin(mod, log, "beta")
+    )
+    path, _ = setup_config(isolated, plugins)
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    base = int(time.time()) + 1000
+    clock = [base]
+    monkeypatch.setattr(notify.time, "time", lambda: clock[0])
+    worker.tick(base)
+    active = [False]
+    original_beta = worker.destinations["beta"].target
+    worker.destinations["beta"].target = lambda: original_beta() if active[0] else None
+    clock[0] = base + 10
+    worker.tick(base + 10)
+    active[0] = True
+    record(ledger, TASK, 0, "done", base + 1)
+    other_task = "t_" + "e" * 16
+    record(ledger, other_task, 0, "done", base + 24)
+    original_alpha_send = worker.destinations["alpha"].send
+
+    def alpha_send(notice):
+        result = original_alpha_send(notice)
+        clock[0] = base + 28
+        return result
+
+    worker.destinations["alpha"].send = alpha_send
+    clock[0] = base + 20
+    worker.tick(base + 20)
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1 and lines[0].startswith("alpha ")
+    clock[0] = base + 40
+    worker.tick(base + 40)
+    assert not [
+        line for line in log.read_text().splitlines() if line.startswith("beta ")
+    ]
+    record(ledger, other_task, 1, "done", base + 41)
+    clock[0] = base + 41
+    worker.tick(base + 41)
+    beta_lines = [
+        line for line in log.read_text().splitlines() if line.startswith("beta ")
+    ]
+    assert len(beta_lines) == 1 and other_task in beta_lines[0]
 
 
 def test_target_none_pauses_only_that_destination(isolated, monkeypatch):
@@ -1103,6 +1198,77 @@ def test_stale_destination_rows_removed_and_return_starts_fresh(isolated, monkey
     assert len(beta_after) == 2
     assert notify.once_for(("task", TASK, 2)) in beta_after[1]
     assert notify.once_for(("task", TASK, 1)) not in beta_after[1]
+
+
+def test_removed_only_destination_clears_rows_and_starts_fresh(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    path, _ = setup_config(isolated, write_fake_plugin(mod, log, "alpha"))
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    now = int(time.time()) + 100
+    worker.tick(now)
+    record(ledger, TASK, 0, "done", now + 1)
+    worker.tick(now + 1)
+    assert len(log.read_text().splitlines()) == 1
+    removed = notify.Notifier(cfg, path, ledger, {})
+    with closing(sqlite3.connect(worker.store)) as db:
+        assert db.execute("select count(*) from window").fetchone()[0] == 0
+        assert db.execute("select count(*) from notices").fetchone()[0] == 0
+    record(ledger, TASK, 1, "done", now + 5)
+    record(ledger, TASK, 2, "done", now + 6)
+    removed.tick(now + 10)
+    assert len(log.read_text().splitlines()) == 1
+    returned = notify.Notifier(cfg, path, ledger, extensions)
+    returned.tick(now + 20)
+    lines = log.read_text().splitlines()
+    assert len(lines) == 1
+    record(ledger, TASK, 3, "done", now + 21)
+    returned.tick(now + 21)
+    lines = log.read_text().splitlines()
+    assert len(lines) == 2
+    assert notify.once_for(("task", TASK, 1)) not in lines[1]
+    assert notify.once_for(("task", TASK, 2)) not in lines[1]
+    assert notify.once_for(("task", TASK, 3)) in lines[1]
+
+
+def test_pausing_beta_preserves_alpha_pending_and_window(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    plugins = (
+        write_fake_plugin(mod, log, "alpha", mode="busy")
+        + "\n"
+        + write_fake_plugin(mod, log, "beta")
+    )
+    path, _ = setup_config(isolated, plugins)
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    now = int(time.time()) + 100
+    worker.tick(now)
+    record(ledger, TASK, 0, "done", now + 1)
+    worker.tick(now + 1)
+    worker.destinations["beta"].target = lambda: None
+    record(ledger, TASK, 1, "done", now + 5)
+    worker.tick(now + 10)
+    with closing(sqlite3.connect(worker.store)) as db:
+        windows = dict(db.execute("select destination,enabled from window").fetchall())
+        rows = db.execute(
+            "select destination,result from notices order by destination,once_key"
+        ).fetchall()
+    assert windows == {"alpha": 1, "beta": 0}
+    assert rows == [
+        ("alpha", "pending"),
+        ("alpha", "pending"),
+        ("beta", "sent"),
+    ]
+    alpha_lines = [
+        line for line in log.read_text().splitlines() if line.startswith("alpha ")
+    ]
+    assert len(alpha_lines) == 2
 
 
 def test_rejects_newer_notify_store_version(isolated):
