@@ -1,8 +1,10 @@
 import fcntl
+import hashlib
 import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -10,7 +12,7 @@ from string import Formatter
 
 import pytest
 
-from hermes_mcp_relay import cli, config, lane
+from hermes_mcp_relay import cli, config, delivery, lane, notify
 from hermes_mcp_relay.ledger import Ledger
 from hermes_mcp_relay.messages import EN, JA, Refuse
 from hermes_mcp_relay.plugins import Extensions, Question
@@ -116,7 +118,9 @@ def test_cursor_and_reply_recovery(service, monkeypatch):
     db = service.ledger
     row = db.active()[0]
     db.start(row, Path.home())
-    db.finish(row, "needs_reply", "Which?", "session")
+    with db.transaction() as conn:
+        db.finish(conn, row["id"], "needs_reply", "Which?", session="session")
+
     with pytest.raises(Refuse):
         service.reply(key, "token: abc")
     assert service.listing("task", prior)["items"][0]["status"] == "needs_reply"
@@ -274,7 +278,8 @@ def test_environment(service, isolated):
 def ask(service, key):
     row = next(row for row in service.ledger.active() if row["id"] == key)
     service.ledger.start(row, Path.home())
-    service.ledger.finish(row, "needs_reply", "Which?", "session")
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, row["id"], "needs_reply", "Which?", session="session")
     return service.result(key)["turn"]
 
 
@@ -387,7 +392,8 @@ def test_late_finish_in_delta(service):
             "insert into events select id,turn,status,queued+1 from tasks where status='done'"
         )
     cursor = service.listing("task")["cursor"]
-    service.ledger.finish(row, "done", "finished")
+    with service.ledger.transaction() as db:
+        service.ledger.finish(db, row["id"], "done", "finished")
     with service.ledger.connect(True) as db:
         db.execute(
             "update events set occurred=? where task=?", (row["queued"] + 300, key)
@@ -408,3 +414,263 @@ def test_unreadable_profiles_directory(service):
     finally:
         folder.chmod(0o700)
     assert not service.agents().get("attention")
+
+
+def test_request_id_and_timestamps(service):
+    key = service.submit("title", "text", "raw-request")["id"]
+    with service.ledger.connect() as db:
+        row = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+        assert row["request_id"] == hashlib.sha256(b"raw-request").hexdigest()
+        assert row["request_id"] != "raw-request"
+        assert row["created"] == row["queued"] == row["changed"]
+        assert row["hidden"] == 0
+        db.execute(
+            "update tasks set created=10,queued=10,changed=10 where id=?", (key,)
+        )
+        db.commit()
+    ask(service, key)
+    service.reply(key, "blue")
+    with service.ledger.connect() as db:
+        row = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+        assert row["created"] == 10
+        assert row["queued"] > 10 and row["changed"] > 10
+        assert row["status"] == "queued" and row["turn"] == 1
+        assert row["answer"] == "blue" and row["result"] == ""
+        assert service.ledger.find(db, "raw-request")["id"] == key
+
+
+def test_ledger_api_rows_changes_and_hide(service):
+    first = service.submit("first", "text", "row-1")["id"]
+    second = service.submit("second", "text", "row-2")["id"]
+    third = service.submit("third", "text", "row-3")["id"]
+    ask(service, first)
+    with service.ledger.connect() as db:
+        rows = service.ledger.rows(db)
+        assert {row["id"] for row in rows} == {first, second, third}
+        assert len(service.ledger.rows(db, limit=2)) == 2
+    changed, cursor = service.ledger.changes("task", {"a": "1", "b": "2"}, None)
+    assert changed == {"a", "b"} and len(cursor) == 32
+    changed, next_cursor = service.ledger.changes("task", {"a": "1", "b": "3"}, cursor)
+    assert changed == {"b"} and next_cursor != cursor
+    assert service.ledger.changes("task", {"a": "1", "b": "3"}, next_cursor)[0] == set()
+    with pytest.raises(ValueError):
+        service.ledger.changes("task", {}, "missing")
+    prior = service.listing("task")["cursor"]
+    with service.ledger.transaction() as db:
+        service.ledger.hide(db, [first, second])
+    with service.ledger.connect() as db:
+        assert service.ledger.find(db, "row-1")["hidden"] == 1
+        assert {row["id"] for row in service.ledger.rows(db)} == {third}
+    visible = {item["id"] for item in service.listing("task")["items"]}
+    assert visible == {third}
+    assert service.listing("task", prior)["items"] == []
+    with pytest.raises(Refuse, match=EN["result"]):
+        service.result(first)
+    assert service.agents()["agents"][0]["last_request"] is None or (
+        service.agents()["agents"][0]["last_request"]["id"] == third
+    )
+    with pytest.raises(Refuse, match=EN["reply"]):
+        service.reply(third, "answer")
+    with pytest.raises(Refuse, match=EN["reply"]):
+        service.reply(first, "answer")
+    with service.ledger.transaction() as db:
+        with pytest.raises(ValueError):
+            service.ledger.reply(db, first, "answer")
+        service.ledger.hide(db, [])
+
+
+def test_hidden_requests_not_notified(service, isolated):
+    path = isolated / "config.toml"
+    config.init(path)
+    worker = notify.Notifier(service.cfg, path, service.ledger)
+    key = service.submit("title", "text", "notify-1")["id"]
+    ask(service, key)
+    assert any(item == key for item, *_ in worker.events(0, set()))
+    with service.ledger.transaction() as db:
+        service.ledger.hide(db, [key])
+    assert not any(item == key for item, *_ in worker.events(0, set()))
+    assert worker.active(key) is False
+
+    other = service.submit("other", "text", "notify-2")["id"]
+    ask(service, other)
+    with closing(sqlite3.connect(worker.store)) as db:
+        worker.collect(db, 0, time.time() + 10)
+        db.commit()
+        pending = db.execute(
+            "select result from notices where item=?", (other,)
+        ).fetchone()
+        assert pending and pending[0] == "pending"
+    with service.ledger.transaction() as db:
+        service.ledger.hide(db, [other])
+    assert worker.active(other) is False
+    assert not any(item == other for item, *_ in worker.events(0, set()))
+
+
+def test_finish_reply_race(service):
+    errors = []
+    for index in range(10):
+        key = service.submit("race", "text", f"race-{index}")["id"]
+        ask(service, key)
+        barrier = threading.Barrier(2)
+
+        def finishing(key=key, barrier=barrier):
+            try:
+                barrier.wait(timeout=5)
+                with service.ledger.transaction() as db:
+                    service.ledger.finish(db, key, "done", "finished")
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+
+        def replying(key=key, barrier=barrier):
+            try:
+                barrier.wait(timeout=5)
+                service.reply(key, "blue")
+            except Refuse:
+                pass
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+
+        threads = [
+            threading.Thread(target=finishing),
+            threading.Thread(target=replying),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(5)
+            assert not thread.is_alive()
+        assert not errors
+        with service.ledger.connect() as db:
+            row = dict(db.execute("select * from tasks where id=?", (key,)).fetchone())
+        if row["status"] == "queued":
+            assert row["answer"] == "blue" and row["turn"] == 1
+            assert row["result"] == ""
+        else:
+            assert row["status"] == "done" and row["result"] == "finished"
+        assert row["created"] <= row["changed"]
+
+
+def test_migrate_v0_ledger(isolated):
+    db_path = isolated / "ledger.sqlite"
+    old = sqlite3.connect(db_path)
+    old.executescript(
+        """
+        create table tasks(
+          id text primary key, request_id text unique not null, signature text not null,
+          agent text not null, title text not null, body text not null,
+          queued real not null, status text not null default 'queued',
+          turn integer not null default 0, answer text, cwd text, session text,
+          result text not null default ''
+        );
+        create table events(task text, turn integer, event text, occurred real, primary key(task,turn));
+        create table cursors(id text primary key, kind text, hashes text);
+        """
+    )
+    from hermes_mcp_relay.service import digest
+
+    sig = digest(["default", "old title", "old body"])
+    old.execute(
+        """insert into tasks(id,request_id,signature,agent,title,body,queued,status,
+           turn,answer,cwd,session,result) values(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            "t_12345678",
+            "old-request",
+            sig,
+            "default",
+            "old title",
+            "old body",
+            100.0,
+            "done",
+            0,
+            None,
+            "/tmp",
+            "session-1",
+            "old result",
+        ),
+    )
+    old.execute(
+        """insert into tasks(id,request_id,signature,agent,title,body,queued,status,
+           turn,answer,cwd,session,result) values(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            "t_abcdef0123456789",
+            "other-request",
+            "other-sig",
+            "default",
+            "other",
+            "body",
+            200.0,
+            "needs_reply",
+            0,
+            None,
+            None,
+            "session-2",
+            "Which?",
+        ),
+    )
+    old.execute("insert into events values(?,?,?,?)", ("t_12345678", 0, "done", 150.0))
+    old.execute(
+        "insert into events values(?,?,?,?)",
+        ("t_abcdef0123456789", 0, "question", 205.0),
+    )
+    old.execute("insert into cursors values(?,?,?)", ("cursor-1", "task", "{}"))
+    old.commit()
+    old.close()
+
+    ledger = Ledger(isolated)
+    with ledger.connect() as db:
+        assert db.execute("pragma user_version").fetchone()[0] == 1
+        first = dict(db.execute("select * from tasks where id='t_12345678'").fetchone())
+        assert first["request_id"] == hashlib.sha256(b"old-request").hexdigest()
+        assert first["signature"] == sig
+        assert first["created"] == 100.0 and first["changed"] == 150.0
+        assert first["hidden"] == 0 and first["result"] == "old result"
+        assert first["cwd"] == "/tmp" and first["session"] == "session-1"
+        second = dict(
+            db.execute("select * from tasks where id='t_abcdef0123456789'").fetchone()
+        )
+        assert second["request_id"] == hashlib.sha256(b"other-request").hexdigest()
+        assert second["created"] == 200.0 and second["changed"] == 205.0
+        assert second["status"] == "needs_reply" and second["result"] == "Which?"
+        assert db.execute("select id from cursors").fetchall()[0][0] == "cursor-1"
+        assert ledger.find(db, "old-request")["id"] == "t_12345678"
+
+    again = Ledger(isolated)
+    with again.connect() as db:
+        assert db.execute("pragma user_version").fetchone()[0] == 1
+        stored = db.execute(
+            "select request_id from tasks where id='t_12345678'"
+        ).fetchone()[0]
+        assert stored == hashlib.sha256(b"old-request").hexdigest()
+        assert stored != hashlib.sha256(stored.encode()).hexdigest()
+
+    cfg = config.Config(agents={"allow": ["default"]})
+    restored = Service(cfg, again, Extensions(cfg))
+    assert restored.result("t_12345678")["body"] == "old result"
+    assert restored.submit("old title", "old body", "old-request") == {
+        "id": "t_12345678"
+    }
+    with pytest.raises(Refuse, match=EN["conflict"]):
+        restored.submit("changed title", "old body", "old-request")
+
+
+def test_identifier_lengths(monkeypatch):
+    monkeypatch.setattr(delivery, "request", lambda *args: (200, None, b'{"ok":true}'))
+    url = "https://script.google.com/macros/s/demo/exec"
+    once = "0" * 32
+    for identifier in (
+        "t_123456",
+        "t_12345678",
+        "t_" + "a" * 32,
+        "job-123456abcdef",
+    ):
+        assert delivery.apps_script(url, "key", identifier, "done", once) == "sent"
+    for identifier in (
+        "t_12345",
+        "t_" + "a" * 33,
+        "T_" + "a" * 16,
+        "t_xyz123",
+        "job-123456abcde",
+    ):
+        assert delivery.apps_script(url, "key", identifier, "done", once) == "format"
+    script = (Path(__file__).parents[1] / "examples/apps-script/notify.gs").read_text()
+    assert "t_[a-f0-9]{6,32}" in script

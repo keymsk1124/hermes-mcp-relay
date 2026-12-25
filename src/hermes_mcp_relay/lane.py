@@ -167,7 +167,14 @@ class Lane:
                 if row["id"] in self.jobs:
                     return
                 reason = "startup"
-        self.ledger.finish(row, "failed", self.cfg.msg[reason])
+        with self.ledger.transaction() as db:
+            self.ledger.finish(
+                db,
+                row["id"],
+                "failed",
+                self.cfg.msg[reason],
+                turn=row["turn"],
+            )
 
     def recover(self, row):
         key = row["id"]
@@ -197,7 +204,15 @@ class Lane:
             session = result["session"]
         except (FileNotFoundError, ValueError, KeyError, TypeError):
             status, text, session = "failed", self.cfg.msg["interrupted"], None
-        self.ledger.finish(row, status, text, session)
+        with self.ledger.transaction() as db:
+            self.ledger.finish(
+                db,
+                row["id"],
+                status,
+                text,
+                session=session,
+                turn=row["turn"],
+            )
         lock.unlink(missing_ok=True)
         path.unlink(missing_ok=True)
 

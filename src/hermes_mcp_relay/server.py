@@ -54,7 +54,7 @@ def app(service, key):
             if name in ("reply", "get_result"):
                 item = arguments.get("id")
                 if not isinstance(item, str) or not (
-                    re.fullmatch(r"t_[a-f0-9]{16}|job-[a-f0-9]{12}", item)
+                    re.fullmatch(r"t_[a-f0-9]{6,32}|job-[a-f0-9]{12}", item)
                     or item.startswith(tuple(service.extensions.sources))
                 ):
                     raise ValueError(msg["invalid"])
