@@ -16,7 +16,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
-from test_http import call, running, setup, wait_file
+from test_http import call, post_tool, running, setup, wait_file
 
 from hermes_mcp_relay import config, lane, runner
 from hermes_mcp_relay.ledger import Ledger
@@ -1059,6 +1059,118 @@ def test_cancel_and_kill_the_relay(isolated):
             assert status(first) == "cancelled"
             assert not list((isolated / STATE / "runs").iterdir())
             assert not copies(isolated)
+
+    asyncio.run(scenario())
+
+
+def test_one_plugin_provides_tools_and_turns(isolated):
+    """The plugin's tools queue and read work that its own turns change."""
+
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "relay.log"
+        (isolated / "sample_both.py").write_text(
+            textwrap.dedent(
+                """
+                import time
+                from contextlib import contextmanager
+                from dataclasses import replace
+                from pathlib import Path
+                from typing import Any
+                from hermes_mcp_relay.plugins import Launch, Plugin
+
+                EVENTS = Path.home() / "events"
+
+                def note(text):
+                    with EVENTS.open("a") as out:
+                        print(text, file=out)
+
+                class Turns:
+                    @contextmanager
+                    def prepare(self, turn):
+                        yield Launch()
+                        note("launched " + turn.title)
+
+                    def prompt(self, turn, text):
+                        return text
+
+                    def judge(self, turn, result, verdict):
+                        return replace(verdict, text="judged " + verdict.text)
+
+                def create(ctx):
+                    def accept(title, body):
+                        with ctx.tasks.transaction() as db:
+                            return {"id": ctx.tasks.accept(
+                                db, request_id=title, signature=title,
+                                agent="default", title=title, body=body,
+                            )}
+
+                    async def submit_task(title: str, body: str) -> dict[str, Any]:
+                        return await ctx.run("accept", accept, title, body)
+
+                    def get_result(id: str) -> dict[str, Any]:
+                        with ctx.tasks.connect() as db:
+                            row = db.execute(
+                                "select id,status,result from tasks where id=?", (id,)
+                            ).fetchone()
+                        return dict(row)
+
+                    def slow() -> dict[str, Any]:
+                        note("slow")
+                        time.sleep(30)
+                        return {}
+
+                    return Plugin(
+                        name="sample_both",
+                        tools=[submit_task, get_result, slow],
+                        turns=Turns(),
+                        stop=lambda: note("stop"),
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + f"""
+[tools]
+builtin = false
+[log]
+file = {json.dumps(str(log))}
+[[plugins]]
+use = "sample_both:create"
+"""
+        )
+        events = isolated / "events"
+        async with running(path, url, key) as (process, session):
+            names = {tool.name for tool in (await session.list_tools()).tools}
+            assert names == {"submit_task", "get_result", "slow"}
+            task = await call(session, "submit_task", title="one", body="body")
+            for _ in range(200):
+                result = await call(session, "get_result", **task)
+                if result["status"] == "done":
+                    break
+                await asyncio.sleep(0.05)
+            assert result["result"] == "judged complete"
+
+            # Stop while the lane runs an agent and a request runs a tool.
+            await call(session, "submit_task", title="two", body="long-running")
+            await asyncio.wait_for(wait_file(isolated / "started"), PATIENCE)
+            request = asyncio.create_task(post_tool(url, key, "slow"))
+            await asyncio.to_thread(until, lambda: "slow" in events.read_text())
+            process.send_signal(signal.SIGTERM)
+            began = time.monotonic()
+            await asyncio.wait_for(process.wait(), PATIENCE)
+            # Requests and background work have 3 seconds each.
+            assert time.monotonic() - began < 8
+            assert process.returncode == 0
+            await asyncio.gather(request, return_exceptions=True)
+        assert events.read_text().splitlines() == [
+            "launched one",
+            "launched two",
+            "slow",
+            "stop",
+        ]
+        assert f"tool submit_task ok {task['id']}" in log.read_text()
 
     asyncio.run(scenario())
 

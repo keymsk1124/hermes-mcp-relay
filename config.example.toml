@@ -18,6 +18,7 @@ turn_timeout_minutes = 60
 
 [cron]
 agents = []
+silent_texts = []
 
 [checks]
 secrets = true
@@ -27,6 +28,9 @@ method = "none"
 
 [log]
 file = ""  # Optional rotating log file
+
+[tools]
+builtin = true  # Set to false to expose only plugin tools
 
 # [[plugins]]
 # use = "module:factory"

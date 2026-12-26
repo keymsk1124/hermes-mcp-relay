@@ -318,3 +318,35 @@ def test_profile_log_transitions(isolated, caplog):
         "notify cron_unavailable default",
         "notify cron_recovered default",
     ]
+
+
+def test_cron_silent_texts_are_not_notified(scheduled, isolated):
+    cfg, _ = scheduled(archive("変化なし"))
+    cfg.cron.silent_texts = ["変化なし"]
+    events = list(notify.routine_events(cfg, "default", 0))
+    assert [(item, event) for item, event, _, _ in events] == [("job-" + JOB, "silent")]
+    path = isolated / "config.toml"
+    config.init(path)
+    worker = notify.Notifier(cfg, path, Ledger(isolated))
+    with closing(sqlite3.connect(worker.store)) as db:
+        worker.collect(db, 0, time.time() + 30)
+        db.commit()
+        rows = db.execute("select item,event,result from notices").fetchall()
+    assert rows == [("job-" + JOB, "silent", "silent")]
+
+
+def test_cron_silent_texts_do_not_silence_other_output(scheduled):
+    cfg, _ = scheduled(archive("different report"))
+    cfg.cron.silent_texts = ["変化なし"]
+    events = list(notify.routine_events(cfg, "default", 0))
+    assert [(item, event) for item, event, _, _ in events] == [("job-" + JOB, "done")]
+
+
+def test_cron_silent_texts_trim_output_and_config(scheduled):
+    cfg, _ = scheduled(archive("  変化なし \n"))
+    assert config.Config(cron={"silent_texts": ["  変化なし  "]}).cron.silent_texts == [
+        "変化なし"
+    ]
+    cfg.cron.silent_texts = ["変化なし"]
+    events = list(notify.routine_events(cfg, "default", 0))
+    assert [(item, event) for item, event, _, _ in events] == [("job-" + JOB, "silent")]

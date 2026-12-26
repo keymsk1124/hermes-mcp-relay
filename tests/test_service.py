@@ -24,6 +24,8 @@ def test_messages():
         return {field for _, field, _, _ in Formatter().parse(msg) if field}
 
     assert EN.keys() == JA.keys()
+    assert EN["unknown"] == EN["invalid"]
+    assert JA["unknown"] == JA["invalid"]
     for key in EN:
         assert fields(EN[key]) == fields(JA[key])
 
@@ -43,6 +45,10 @@ def test_messages():
         ('[server]\nname=""', "server.name"),
         ("[log]\nfile=1", "log.file"),
         ("[agents]\nturn_timeout_minutes=0", "agents.turn_timeout_minutes"),
+        ('[cron]\nsilent_texts="no"', "cron.silent_texts"),
+        ('[cron]\nsilent_texts=[""]', "cron.silent_texts"),
+        ('[cron]\nsilent_texts=["   "]', "cron.silent_texts"),
+        ('[tools]\nbuiltin="false"', "tools.builtin"),
     ],
 )
 def test_invalid_config(isolated, text, key):
@@ -242,6 +248,7 @@ def test_secret(service, text):
 
 class Source:
     prefix = "ask-"
+    checked = True
     saved = None
 
     def questions(self):
@@ -257,6 +264,20 @@ class Broken(Source):
 
     def questions(self):
         raise OSError()
+
+
+class UncheckedSource(Source):
+    prefix = "open-"
+    checked = False
+    status = "saved"
+
+    def questions(self):
+        if self.saved is None:
+            yield Question("open-1", "color", "Which?")
+
+    def answer(self, id, answer):
+        self.saved = answer
+        return self.status
 
 
 def policy():
@@ -279,6 +300,10 @@ def policy_plugin(ctx):
     return Plugin(name="sample_policy", checks=[policy()])
 
 
+def unchecked_plugin(ctx):
+    return Plugin(name="sample_unchecked", inboxes=[UncheckedSource()])
+
+
 def test_plugins(service):
     cfg = service.cfg
     cfg.plugins = [
@@ -299,6 +324,39 @@ def test_plugins(service):
     cfg.plugins.append(config.PluginEntry(use=f"{__name__}:source_plugin_again"))
     with pytest.raises(ValueError, match="prefix"):
         Extensions(cfg)
+
+
+def test_inbox_checked_and_answer_status(service):
+    service.cfg.plugins = [
+        config.PluginEntry(use=f"{__name__}:unchecked_plugin"),
+        config.PluginEntry(use=f"{__name__}:source_plugin"),
+        config.PluginEntry(use=f"{__name__}:policy_plugin"),
+    ]
+    service.extensions = Extensions(service.cfg)
+    assert service.reply("open-1", "token: abc") == {
+        "id": "open-1",
+        "status": "saved",
+    }
+    assert service.extensions.sources["open-"].saved == "token: abc"
+    with pytest.raises(Refuse, match="refused"):
+        service.reply("open-1", "deny")
+    with pytest.raises(Refuse, match=EN["secret"]):
+        service.reply("ask-1", "token: abc")
+    UncheckedSource.status = None
+    try:
+        service.cfg.plugins = [config.PluginEntry(use=f"{__name__}:unchecked_plugin")]
+        service.extensions = Extensions(service.cfg)
+        assert service.reply("open-1", "plain") == {"id": "open-1", "status": "done"}
+    finally:
+        UncheckedSource.status = "saved"
+    UncheckedSource.status = 123
+    try:
+        service.cfg.plugins = [config.PluginEntry(use=f"{__name__}:unchecked_plugin")]
+        service.extensions = Extensions(service.cfg)
+        with pytest.raises(Refuse, match=EN["unconfirmed"]):
+            service.reply("open-1", "plain")
+    finally:
+        UncheckedSource.status = "saved"
 
 
 def test_reserved_prefix(monkeypatch):

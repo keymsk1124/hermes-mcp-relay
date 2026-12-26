@@ -19,7 +19,7 @@ def timestamp(value):
     return datetime.fromisoformat(value).timestamp()
 
 
-def silent(directory, job, started, finished, zone):
+def silent(directory, job, started, finished, zone, silent_texts=()):
     # Archives are named when output is saved, before delivery and finish_execution.
     # Never use a later run's result to decide silence for a missed notification.
     if job.get("last_run_silent") and job.get("last_run_at"):
@@ -28,7 +28,10 @@ def silent(directory, job, started, finished, zone):
             return True
     file = profiles.execution_output(directory, job["id"], started, finished, zone)
     try:
-        return file is not None and profiles.response(file.read_text(), job) is None
+        if file is None:
+            return False
+        text = profiles.response(file.read_text(), job)
+        return text is None or text.strip() in silent_texts
     except (ValueError, OSError):
         # A missing, unreadable or invalid archive must not hide a completion.
         return False
@@ -67,6 +70,7 @@ def routine_events(cfg, profile, cutoff, seen=()):
                     timestamp(start),
                     when,
                     datetime.fromisoformat(finish).tzinfo,
+                    cfg.cron.silent_texts,
                 ):
                     event = "silent"
             except READ_ERRORS:
