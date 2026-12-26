@@ -21,6 +21,7 @@ EN = {
     "question": "A reply is required.",
     "no_session": "Cannot resume without a session ID. Some work may already have been done.",
     "invalid": "Invalid operation or arguments.",
+    "unknown": "Invalid operation or arguments.",
     "unavailable": "Temporarily unavailable. Try again later.",
     "conflict": "This request_id already belongs to a different request.",
     "capacity": "Too many pending tasks.",
@@ -68,6 +69,7 @@ JA = {
     "question": "回答が必要です。",
     "no_session": "会話の識別子がないため再開できません。一部の操作は完了している可能性があります。",
     "invalid": "操作または引数を確認してください。",
+    "unknown": "操作または引数を確認してください。",
     "unavailable": "一時的に処理できません。あとでお試しください。",
     "conflict": "この request_id は別の依頼に使われています。",
     "capacity": "待機中と実行中の依頼の合計が上限に達しました。",
@@ -101,3 +103,7 @@ CATALOG = {"en": EN, "ja": JA}
 
 class Refuse(Exception):
     """A safe message to return to the caller."""
+
+    # The result kind in the audit log. The relay replaces it with the exception
+    # type when an unexpected failure is behind the refusal.
+    audit_kind = "error"

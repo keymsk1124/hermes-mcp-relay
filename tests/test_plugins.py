@@ -1,3 +1,4 @@
+import asyncio
 import json
 import secrets
 import socket
@@ -8,14 +9,17 @@ import textwrap
 import threading
 import time
 from contextlib import closing
+from typing import Any
 
 import pytest
 import uvicorn
+from mcp.server.fastmcp import FastMCP
 
-from hermes_mcp_relay import cli, config, lane, notify, plugins, profiles
+from hermes_mcp_relay import cli, config, lane, notify, plugins, profiles, tools
 from hermes_mcp_relay.ledger import SCHEMA_VERSION, Ledger
 from hermes_mcp_relay.messages import EN, Refuse
 from hermes_mcp_relay.plugins import Extensions, Plugin, Question, Worker
+from hermes_mcp_relay.server import app
 from hermes_mcp_relay.service import Service
 
 
@@ -444,6 +448,7 @@ def test_duplicate_inbox_prefix(isolated, monkeypatch):
         class Box:
             def __init__(self, prefix):
                 self.prefix = prefix
+                self.checked = True
 
             def questions(self):
                 return []
@@ -482,7 +487,6 @@ def test_duplicate_inbox_prefix(isolated, monkeypatch):
 @pytest.mark.parametrize(
     ("field", "key"),
     [
-        ("tools", "plugins.tools"),
         ("turns", "plugins.turns"),
     ],
 )
@@ -961,7 +965,9 @@ def test_each_plugin_reads_only_its_declared_secret(isolated, monkeypatch):
         second.secret("ALPHA_TOKEN")
 
 
-@pytest.mark.parametrize("mode", ["data_dir", "str", "path", "tasks"], ids=lambda m: m)
+@pytest.mark.parametrize(
+    "mode", ["data_dir", "str", "path", "tasks", "inbox"], ids=lambda m: m
+)
 def test_create_cannot_use_data_dir_or_tasks(isolated, monkeypatch, mode):
     mod = module(
         isolated,
@@ -980,6 +986,8 @@ def test_create_cannot_use_data_dir_or_tasks(isolated, monkeypatch, mode):
                 Path(ctx.data_dir)
             elif mode == "tasks":
                 ctx.tasks.transaction()
+            elif mode == "inbox":
+                ctx.inbox.questions({})
             return Plugin(name="sample_context_use")
         """,
     )
@@ -1343,6 +1351,7 @@ def test_start_failing_after_signal_is_a_normal_shutdown(isolated, monkeypatch, 
 class Box:
     def __init__(self, prefix, questions=None, answer=None):
         self.prefix = prefix
+        self.checked = True
         self._questions = questions
         self._answer = answer
 
@@ -1474,6 +1483,7 @@ def test_invalid_message_override(isolated, monkeypatch, key, value):
         ("excluded", "{agent} is outside {key}"),
         ("marker", "[[CUSTOM]]"),
         ("ok", "Checked normally."),
+        ("unknown", "Unknown argument."),
     ],
 )
 def test_valid_message_override(isolated, monkeypatch, key, value):
@@ -1641,6 +1651,7 @@ def test_malformed_plugin_fields_are_config_errors(isolated, monkeypatch, mode, 
             if ctx.settings["mode"] == "answer":
                 class Box:
                     prefix = "ask-"
+                    checked = True
 
                     def questions(self):
                         return []
@@ -1833,3 +1844,654 @@ def test_malformed_plugin_is_cli_config_error(isolated, monkeypatch):
     assert result.returncode != 0
     assert "plugins.workers" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def sample_tool(name):
+    def tool(value: str = "") -> dict[str, Any]:
+        """Sample tool."""
+        return {"value": value}
+
+    tool.__name__ = name
+    return tool
+
+
+def test_plugin_tools_validation_and_duplicates(isolated, monkeypatch):
+    first = sample_tool("sample_tool")
+    second = sample_tool("sample_tool")
+    with pytest.raises(ValueError, match="plugins.tools"):
+        make_extensions(
+            isolated,
+            monkeypatch,
+            Plugin(name="sample_first", tools=[first]),
+            Plugin(name="sample_second", tools=[second]),
+        )
+    with pytest.raises(ValueError, match="plugins.tools"):
+        make_extensions(
+            isolated,
+            monkeypatch,
+            Plugin(name="sample_same", tools=[first, second]),
+        )
+    get_result = sample_tool("get_result")
+    monkeypatch.setitem(
+        globals(),
+        "sample_tool_plugin",
+        lambda ctx: Plugin(name="sample_tool", tools=[get_result]),
+    )
+    with pytest.raises(ValueError, match="plugins.tools"):
+        Extensions(
+            config.Config(plugins=[{"use": f"{__name__}:sample_tool_plugin"}]),
+            root=isolated / "state",
+        )
+    cfg = config.Config(
+        tools={"builtin": False},
+        plugins=[{"use": f"{__name__}:sample_tool_plugin"}],
+    )
+    extensions = Extensions(cfg, root=isolated / "state")
+    assert list(extensions.tool_fns) == ["get_result"]
+    monkeypatch.setitem(
+        globals(),
+        "sample_bad_tool_plugin",
+        lambda ctx: Plugin(name="sample_bad_tool", tools=[object()]),
+    )
+    with pytest.raises(ValueError, match="plugins.tools"):
+        Extensions(
+            config.Config(plugins=[{"use": f"{__name__}:sample_bad_tool_plugin"}]),
+            root=isolated / "state",
+        )
+    monkeypatch.setitem(
+        globals(),
+        "sample_bad_tools_plugin",
+        lambda ctx: Plugin(name="sample_bad_tools", tools=None),
+    )
+    with pytest.raises(ValueError, match="plugins.tools"):
+        Extensions(
+            config.Config(plugins=[{"use": f"{__name__}:sample_bad_tools_plugin"}]),
+            root=isolated / "state",
+        )
+
+
+def test_context_inbox_and_cron(isolated, monkeypatch):
+    class Box:
+        prefix = "note-"
+        checked = True
+
+        def questions(self):
+            return [
+                Question("note-1", "title", "body"),
+                Question("note-2", "second", "other"),
+            ]
+
+        def answer(self, id, answer):
+            return "saved"
+
+    monkeypatch.setitem(
+        globals(),
+        "sample_context_plugin",
+        lambda ctx: Plugin(name="sample_context", inboxes=[Box()]),
+    )
+    cfg = config.Config(
+        agents={"allow": ["default"]},
+        cron={"agents": ["default"]},
+        plugins=[{"use": f"{__name__}:sample_context_plugin"}],
+    )
+    cron = cfg.hermes.root / "cron"
+    cron.mkdir()
+    (cron / "jobs.json").write_text(
+        json.dumps({"jobs": [{"id": "123456abcdef", "name": "Job"}]})
+    )
+    extensions = Extensions(cfg, root=isolated / "state")
+    ctx = extensions.contexts[0]
+    issues = {}
+    questions = ctx.inbox.questions(issues)
+    assert isinstance(questions, list)
+    assert [q["id"] for q in questions] == ["note-1", "note-2"]
+    assert [q["id"] for q in ctx.inbox.questions(issues, only="note-1")] == ["note-1"]
+    assert issues == {}
+    assert ctx.inbox.answer("note-1", "value") == "saved"
+    items = list(ctx.cron())
+    assert [(item["id"], item["title"]) for item in items] == [
+        ("job-123456abcdef", "Job")
+    ]
+
+
+def test_inbox_questions_releases_lock_before_iteration(isolated, monkeypatch):
+    class Box:
+        prefix = "note-"
+        checked = True
+
+        def questions(self):
+            return [
+                Question("note-1", "first", "body"),
+                Question("note-2", "second", "body"),
+            ]
+
+        def answer(self, id, answer):
+            return "saved"
+
+    extensions = make_extensions(
+        isolated, monkeypatch, Plugin(name="sample_lock", inboxes=[Box()])
+    )
+    ctx = extensions.contexts[0]
+
+    async def scenario():
+        def answer(item_id):
+            return {"status": ctx.inbox.answer(item_id, "value")}
+
+        async with asyncio.timeout(1):
+            for item in ctx.inbox.questions({}):
+                assert await ctx.run("answer", answer, item["id"]) == {
+                    "status": "saved"
+                }
+
+    asyncio.run(scenario())
+
+
+def test_context_cron_records_issues(isolated, monkeypatch, caplog):
+    monkeypatch.setitem(
+        globals(),
+        "sample_cron_plugin",
+        lambda ctx: Plugin(name="sample_cron"),
+    )
+    cfg = config.Config(
+        agents={"allow": ["default"]},
+        cron={"agents": ["default"]},
+        plugins=[{"use": f"{__name__}:sample_cron_plugin"}],
+    )
+    cron = cfg.hermes.root / "cron"
+    cron.mkdir()
+    (cron / "jobs.json").write_text("{")
+    extensions = Extensions(cfg, root=isolated / "state")
+    ctx = extensions.contexts[0]
+    issues = {}
+    assert list(ctx.cron(issues)) == []
+    assert issues == {"cron/default": EN["profile"]}
+    with caplog.at_level("WARNING", logger="hermes_mcp_relay.plugins"):
+        assert list(ctx.cron()) == []
+    assert "cron unavailable default" in caplog.text
+
+
+def test_context_run_results_thread_and_audit(isolated, monkeypatch, caplog):
+    extensions = make_extensions(isolated, monkeypatch, Plugin(name="sample_run"))
+    ctx = extensions.contexts[0]
+    main_thread = threading.get_ident()
+    threads = []
+
+    def success(value):
+        threads.append(threading.get_ident())
+        return {
+            "id": "t_" + "a" * 16,
+            "status": "done",
+            "value": value,
+        }
+
+    def refuse(value):
+        raise Refuse("safe refusal")
+
+    def fail(value):
+        raise RuntimeError("private_failure_detail")
+
+    with caplog.at_level("INFO", logger="hermes_mcp_relay.tools"):
+        result = asyncio.run(ctx.run("sample_ok", success, "private-argument"))
+        refused = asyncio.run(ctx.run("sample_refuse", refuse, "private-argument"))
+        failed = asyncio.run(ctx.run("sample_fail", fail, "private-argument"))
+    assert result["value"] == "private-argument"
+    assert result["id"] == "t_" + "a" * 16
+    assert refused == {"error": "safe refusal"}
+    assert failed == {"error": EN["unavailable"]}
+    assert threads and threads[0] != main_thread
+    log = caplog.text
+    assert "tool sample_ok done t_aaaaaaaaaaaaaaaa" in log
+    assert "tool sample_refuse error -" in log
+    assert "tool sample_fail RuntimeError -" in log
+    for secret in ("private_failure_detail", "private-argument", "safe refusal"):
+        assert secret not in log
+
+
+def test_context_run_respects_deadline(isolated, monkeypatch):
+    extensions = make_extensions(isolated, monkeypatch, Plugin(name="sample_run"))
+    ctx = extensions.contexts[0]
+    called = []
+
+    def work():
+        called.append(True)
+        return {"id": "t_" + "a" * 16}
+
+    extensions.deadline = time.monotonic() - 1
+    assert asyncio.run(ctx.run("sample_deadline", work)) == {"error": EN["unavailable"]}
+    assert called == []
+    started = time.monotonic()
+    extensions.deadline = time.monotonic() + 0.1
+
+    def slow():
+        time.sleep(2)
+        return {"id": "t_" + "a" * 16}
+
+    assert asyncio.run(ctx.run("sample_slow", slow)) == {"error": EN["unavailable"]}
+    assert time.monotonic() - started < 1
+
+
+def test_inbox_requires_checked(isolated, monkeypatch):
+    class Box:
+        prefix = "ask-"
+
+        def questions(self):
+            return []
+
+        def answer(self, id, answer):
+            return None
+
+    with pytest.raises(ValueError, match="plugins.inboxes"):
+        make_extensions(
+            isolated,
+            monkeypatch,
+            Plugin(name="sample_checked", inboxes=[Box()]),
+        )
+
+
+def test_context_run_async_cancellation_and_stopiteration(isolated, monkeypatch):
+    extensions = make_extensions(isolated, monkeypatch, Plugin(name="sample_run"))
+    ctx = extensions.contexts[0]
+
+    async def scenario():
+        async def ok():
+            return {"id": "t_" + "a" * 16, "status": "done"}
+
+        assert await ctx.run("sample_async", ok) == {
+            "id": "t_" + "a" * 16,
+            "status": "done",
+        }
+
+        def stop():
+            raise StopIteration()
+
+        async with asyncio.timeout(1):
+            assert await ctx.run("sample_stop", stop) == {"error": EN["unavailable"]}
+
+        async def quit_():
+            raise SystemExit(3)
+
+        assert await ctx.run("sample_quit", quit_) == {"error": EN["unavailable"]}
+
+        def slow():
+            time.sleep(0.5)
+            return {"status": "done"}
+
+        try:
+            async with asyncio.timeout(0.05):
+                await ctx.run("sample_cancel", slow)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("cancellation was swallowed")
+
+    asyncio.run(scenario())
+
+
+def test_async_tool_respects_running_deadline(isolated, monkeypatch):
+    extensions = make_extensions(isolated, monkeypatch, Plugin(name="sample_run"))
+    ctx = extensions.contexts[0]
+
+    async def slow():
+        await asyncio.sleep(0.4)
+        return {"status": "done"}
+
+    extensions.deadline = time.monotonic() + 0.1
+    started = time.monotonic()
+    assert asyncio.run(ctx.run("sample_async_deadline", slow)) == {
+        "error": EN["unavailable"]
+    }
+    assert time.monotonic() - started < 0.3
+
+
+def test_builtin_safe_records_exception_type():
+    class FakeService:
+        msg = EN
+
+        def agents(self):
+            raise sqlite3.OperationalError("private db detail")
+
+    async def scenario():
+        list_agents = tools.builtin_tools(FakeService())[0]
+        token = tools.begin_audit()
+        try:
+            assert await list_agents() == {"error": EN["unavailable"]}
+            assert tools.audit_state().kind == "OperationalError"
+        finally:
+            tools.end_audit(token)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def bad(value: str) -> str:\n    return value",
+        "def bad() -> dict:\n    return {}",
+        "def bad() -> dict[Any, Any]:\n    return {}",
+        "def bad() -> dict[str, int]:\n    return {}",
+        "def bad() -> dict[str, Any] | None:\n    return {}",
+        "def bad() -> Any:\n    return {}",
+        "from typing import Dict\ndef bad() -> Dict[str, Any]:\n    return {}",
+        "from typing import Mapping\ndef bad() -> Mapping[str, Any]:\n    return {}",
+        "from collections.abc import Mapping\ndef bad() -> Mapping:\n    return {}",
+        "def bad() -> list[dict]:\n    return []",
+        (
+            "from typing import TypedDict\n"
+            "class Result(TypedDict):\n"
+            "    value: str\n"
+            "def bad() -> Result:\n"
+            "    return {'value': 'x'}"
+        ),
+        (
+            "from enum import Enum\n"
+            "class Color(Enum):\n"
+            "    RED = 'red'\n"
+            "def bad(color: Color) -> dict[str, Any]:\n"
+            "    return {}"
+        ),
+        (
+            "from datetime import date\n"
+            "def bad(day: date) -> dict[str, Any]:\n"
+            "    return {}"
+        ),
+        "def bad(pair: tuple[int, int]) -> dict[str, Any]:\n    return {}",
+    ],
+)
+def test_plugin_tool_unsupported_annotations_rejected(isolated, monkeypatch, body):
+    mod = module(
+        isolated,
+        monkeypatch,
+        f"""
+        from typing import Any
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            {textwrap.indent(textwrap.dedent(body), "            ").strip()}
+            return Plugin(name="sample_bad_tool", tools=[bad])
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    with pytest.raises(ValueError, match="plugins.tools"):
+        Extensions(config.load(path), path=path, root=isolated / "state")
+
+
+def test_plugin_tool_supported_annotations_accepted(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from typing import Any, Literal, Optional
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            def sample(
+                name: str,
+                count: int = 0,
+                tags: list[str] | None = None,
+                kind: Literal["a", "b"] = "a",
+                extra: Optional[dict[str, Any]] = None,
+            ) -> dict[str, Any]:
+                \"\"\"Sample tool.\"\"\"
+                return {"name": name}
+
+            return Plugin(name="sample_good_tool", tools=[sample])
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    extensions = Extensions(config.load(path), path=path, root=isolated / "state")
+    assert list(extensions.tool_fns) == ["sample"]
+
+
+def test_check_rejects_invalid_tool_definition(isolated, monkeypatch):
+    mod = module(
+        isolated,
+        monkeypatch,
+        """
+        from hermes_mcp_relay.plugins import Plugin
+
+        def create(ctx):
+            def bad(value: str) -> str:
+                return value
+
+            return Plugin(name="sample_bad_check_tool", tools=[bad])
+        """,
+    )
+    path = write_config(
+        isolated,
+        f"""
+        [[plugins]]
+        use = "{mod}:create"
+        """,
+    )
+    write_secrets(isolated)
+    before = {str(p.relative_to(isolated)) for p in isolated.rglob("*")}
+    result = run_cli(isolated, "check", "--config", str(path))
+    after = {str(p.relative_to(isolated)) for p in isolated.rglob("*")}
+    assert result.returncode != 0
+    assert "plugins.tools" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert before == after
+
+
+@pytest.fixture
+def call_tool(isolated, monkeypatch, caplog):
+    """Call tools of the given plugins as MCP does and read the audit lines."""
+    monkeypatch.setattr(FastMCP, "streamable_http_app", lambda self: self)
+    caplog.set_level("INFO", logger="hermes_mcp_relay.tools")
+
+    class Caller:
+        def load(self, *items):
+            self.extensions = make_extensions(isolated, monkeypatch, *items)
+            self.ctx = self.extensions.contexts[0]
+            root = isolated / "state"
+            root.mkdir(mode=0o700)
+            service = Service(self.extensions.cfg, Ledger(root), self.extensions)
+            self.server = app(service, "key").inner
+
+        async def __call__(self, name, **arguments):
+            return (await self.server.call_tool(name, arguments))[1]
+
+        @property
+        def lines(self):
+            return [
+                record.getMessage()
+                for record in caplog.records
+                if record.name == "hermes_mcp_relay.tools"
+            ]
+
+    return Caller()
+
+
+def test_plugin_tool_refusal_has_one_shape(call_tool):
+    def refuse_any() -> dict[str, Any]:
+        raise Refuse("why")
+
+    def refuse_str() -> dict[str, str]:
+        raise Refuse("why")
+
+    call_tool.load(Plugin(name="sample_shape", tools=[refuse_any, refuse_str]))
+    for name in ("refuse_any", "refuse_str"):
+        assert asyncio.run(call_tool(name)) == {"error": "why"}
+
+
+def test_audit_kind_belongs_to_the_final_result(call_tool):
+    def ok():
+        return {"status": "done"}
+
+    def crash():
+        raise ZeroDivisionError()
+
+    def refuse():
+        raise Refuse("no")
+
+    async def recovered() -> dict[str, Any]:
+        await call_tool.ctx.run("crash", crash)
+        await call_tool.ctx.run("ok", ok)
+        return {"error": "own error"}
+
+    async def refused_later() -> dict[str, Any]:
+        await call_tool.ctx.run("crash", crash)
+        result = await call_tool.ctx.run("refuse", refuse)
+        return {"error": result["error"]}
+
+    async def copied() -> dict[str, Any]:
+        result = await call_tool.ctx.run("crash", crash)
+        return {"error": result["error"]}
+
+    async def first_of_two() -> dict[str, Any]:
+        first = await call_tool.ctx.run("crash", crash)
+        await call_tool.ctx.run("ok", ok)
+        return first
+
+    async def refused_first() -> dict[str, Any]:
+        first = await call_tool.ctx.run("refuse", refuse)
+        await call_tool.ctx.run("crash", crash)
+        return first
+
+    names = [recovered, refused_later, copied, first_of_two, refused_first]
+    call_tool.load(Plugin(name="sample_final", tools=names))
+    for fn in names:
+        assert "error" in asyncio.run(call_tool(fn.__name__))
+    assert call_tool.lines == [
+        "tool recovered error -",
+        "tool refused_later error -",
+        "tool copied ZeroDivisionError -",
+        "tool first_of_two ZeroDivisionError -",
+        "tool refused_first error -",
+    ]
+
+
+def test_work_left_behind_writes_its_own_audit_line(call_tool):
+    tasks = []
+
+    async def later() -> dict[str, Any]:
+        released = asyncio.Event()
+
+        async def work():
+            await released.wait()
+            return await call_tool.ctx.run("left_behind", lambda: {"status": "sent"})
+
+        async def slow():
+            await released.wait()
+            return {"status": "late"}
+
+        tasks.append(asyncio.create_task(work()))
+        tasks.append(asyncio.create_task(call_tool.ctx.run("still_running", slow)))
+        await asyncio.sleep(0)
+        tasks.append(released)
+        return {"status": "done"}
+
+    call_tool.load(Plugin(name="sample_later", tools=[later]))
+
+    async def scenario():
+        assert await call_tool("later") == {"status": "done"}
+        assert call_tool.lines == ["tool later done -"]
+        tasks.pop().set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(scenario())
+    assert call_tool.lines[0] == "tool later done -"
+    assert sorted(call_tool.lines[1:]) == [
+        "tool left_behind sent -",
+        "tool still_running late -",
+    ]
+
+
+def test_ctx_run_in_a_synchronous_tool_writes_one_line(call_tool):
+    def crash():
+        raise ZeroDivisionError()
+
+    def nested() -> dict[str, Any]:
+        return asyncio.run(call_tool.ctx.run("inner", crash))
+
+    call_tool.load(Plugin(name="sample_nested", tools=[nested]))
+    assert asyncio.run(call_tool("nested")) == {"error": EN["unavailable"]}
+    assert call_tool.lines == ["tool nested ZeroDivisionError -"]
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_cancelled_tool_call_propagates_and_is_audited(call_tool, sync):
+    started = threading.Event()
+    release = threading.Event()
+
+    async def wait() -> dict[str, Any]:
+        started.set()
+        await asyncio.sleep(10)
+
+    def wait_sync() -> dict[str, Any]:
+        started.set()
+        release.wait(10)
+
+    fn = wait_sync if sync else wait
+    call_tool.load(Plugin(name="sample_wait", tools=[fn]))
+
+    async def scenario():
+        task = asyncio.create_task(call_tool(fn.__name__))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+    assert call_tool.lines == [f"tool {fn.__name__} CancelledError -"]
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError, StopIteration, SystemExit, KeyboardInterrupt]
+)
+def test_inbox_answer_with_a_failing_check(call_tool, error):
+    """ctx.inbox.answer treats a raising check like the built-in reply does."""
+    raised = []
+
+    def answer(id: str) -> dict[str, Any]:
+        try:
+            call_tool.ctx.inbox.answer(id, "red")
+        except Refuse as refusal:
+            raised.append(str(refusal))
+            raise
+
+    call_tool.load(
+        Plugin(
+            name="sample_check",
+            tools=[answer],
+            inboxes=[Box("ask-", answer=lambda: raised.append("stored"))],
+            checks=[lambda agent, text: fail(error("private"))],
+        )
+    )
+    assert asyncio.run(call_tool("answer", id="ask-1")) == {"error": EN["unavailable"]}
+    assert raised == [EN["unavailable"]]
+    assert asyncio.run(call_tool("reply", id="ask-1", answer="red")) == {
+        "error": EN["unavailable"]
+    }
+    assert raised == [EN["unavailable"]]
+
+    async def submit():
+        async with asyncio.timeout(5):
+            return await call_tool(
+                "submit_task", title="title", body="body", request_id="r-1"
+            )
+
+    assert asyncio.run(submit()) == {"error": EN["unavailable"]}
+    assert call_tool.lines == [
+        f"tool answer {error.__name__} -",
+        f"tool reply {error.__name__} -",
+        f"tool submit_task {error.__name__} -",
+    ]

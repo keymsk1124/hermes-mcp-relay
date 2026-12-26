@@ -56,7 +56,7 @@ def timestamp(value):
     return datetime.fromisoformat(value).timestamp()
 
 
-def silent(directory, job, started, finished, zone):
+def silent(directory, job, started, finished, zone, silent_texts=()):
     # Archives are named when output is saved, before delivery and finish_execution.
     # Never use a later run's result to decide silence for a missed notification.
     if job.get("last_run_silent") and job.get("last_run_at"):
@@ -65,7 +65,10 @@ def silent(directory, job, started, finished, zone):
             return True
     file = profiles.execution_output(directory, job["id"], started, finished, zone)
     try:
-        return file is not None and profiles.response(file.read_text(), job) is None
+        if file is None:
+            return False
+        text = profiles.response(file.read_text(), job)
+        return text is None or text.strip() in silent_texts
     except (ValueError, OSError):
         # A missing, unreadable or invalid archive must not hide a completion.
         return False
@@ -104,6 +107,7 @@ def routine_events(cfg, profile, cutoff, seen=()):
                     timestamp(start),
                     when,
                     datetime.fromisoformat(finish).tzinfo,
+                    cfg.cron.silent_texts,
                 ):
                     event = "silent"
             except READ_ERRORS:
@@ -140,21 +144,30 @@ class Notifier:
     def _init_store(self):
         if not self.destinations:
             if not self.store.exists():
+                with closing(
+                    sqlite3.connect(
+                        self.store, timeout=BUSY_TIMEOUT, isolation_level=None
+                    )
+                ) as db:
+                    db.execute("begin immediate")
+                    try:
+                        self._create_tables(db)
+                        db.execute(f"pragma user_version = {SCHEMA_VERSION}")
+                        db.execute("commit")
+                    except BaseException:
+                        if db.in_transaction:
+                            db.execute("rollback")
+                        raise
                 return
             with closing(
                 sqlite3.connect(self.store, timeout=BUSY_TIMEOUT, isolation_level=None)
             ) as db:
-                version = db.execute("pragma user_version").fetchone()[0]
-                if version > SCHEMA_VERSION:
-                    raise ValueError("notify version")
-                if version < SCHEMA_VERSION:
-                    return
                 db.execute("begin immediate")
                 try:
                     version = db.execute("pragma user_version").fetchone()[0]
                     if version > SCHEMA_VERSION:
                         raise ValueError("notify version")
-                    if version >= SCHEMA_VERSION:
+                    if version == SCHEMA_VERSION:
                         db.execute("delete from notices")
                         db.execute("delete from window")
                     db.execute("commit")
@@ -202,18 +215,7 @@ class Notifier:
             if set(columns) != OLD_WINDOW_COLUMNS:
                 raise ValueError("notify schema")
             db.execute("alter table window rename to window_v0")
-        db.execute(
-            """create table notices(
-               destination text not null, once_key text not null, item text not null,
-               event text not null, occurred real not null, result text not null,
-               attempts integer default 0, first_try real, due real not null,
-               primary key(destination,once_key))"""
-        )
-        db.execute(
-            """create table window(
-               destination text primary key, start real not null,
-               enabled integer not null)"""
-        )
+        self._create_tables(db)
         names = list(self.destinations)
         if old_notices:
             for name in names:
@@ -234,6 +236,21 @@ class Notifier:
                     (name,),
                 )
             db.execute("drop table window_v0")
+
+    @staticmethod
+    def _create_tables(db):
+        db.execute(
+            """create table notices(
+               destination text not null, once_key text not null, item text not null,
+               event text not null, occurred real not null, result text not null,
+               attempts integer default 0, first_try real, due real not null,
+               primary key(destination,once_key))"""
+        )
+        db.execute(
+            """create table window(
+               destination text primary key, start real not null,
+               enabled integer not null)"""
+        )
 
     def _prune(self, db):
         names = list(self.destinations)
@@ -300,7 +317,9 @@ class Notifier:
 
     def collect(self, db, cutoff, now, baseline=False, destinations=None):
         names = (
-            list(destinations) if destinations is not None else list(self.destinations)
+            list(destinations)
+            if destinations is not None
+            else (list(self.destinations) or [""])
         )
         for destination in names:
             seen = {

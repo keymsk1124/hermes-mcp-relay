@@ -89,6 +89,18 @@ class Agents(Strict):
 
 class Cron(Strict):
     agents: list[Profile] = []
+    silent_texts: list[str] = []
+
+    @field_validator("silent_texts")
+    @classmethod
+    def trimmed_silent_texts(cls, value):
+        texts = []
+        for text in value:
+            text = text.strip()
+            if not text:
+                raise ValueError()
+            texts.append(text)
+        return texts
 
 
 class PluginEntry(Strict):
@@ -136,6 +148,10 @@ class Log(Strict):
         return value
 
 
+class Tools(Strict):
+    builtin: bool = True
+
+
 class Config(Strict):
     server: Server = Server()
     hermes: Hermes = Hermes()
@@ -143,6 +159,7 @@ class Config(Strict):
     cron: Cron = Cron()
     checks: Checks = Checks()
     log: Log = Log()
+    tools: Tools = Tools()
     plugins: list[PluginEntry] = []
     _messages: dict[str, str] = PrivateAttr(default_factory=dict)
 

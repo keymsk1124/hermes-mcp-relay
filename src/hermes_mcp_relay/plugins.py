@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import logging
@@ -14,15 +15,38 @@ from importlib import import_module
 from pathlib import Path
 from queue import SimpleQueue
 from string import Formatter
-from types import MappingProxyType
-from typing import Any, Literal, Protocol
+from types import MappingProxyType, NoneType, UnionType
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    Protocol,
+    TypedDict,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
+
+from mcp.server.fastmcp.tools.base import Tool
 
 from . import config, profiles
 from .messages import CATALOG, Refuse
+from .tools import (
+    BUILTIN_TOOL_NAMES,
+    audit,
+    exception_kind,
+    known_id,
+    record_items,
+    record_outcome,
+    result_kind,
+    share_audit,
+)
 
 LOG = logging.getLogger(__name__)
 PLUGIN_NAME = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 PLUGIN_KEY = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 PLUGIN_TIMEOUT = 3.0
 # These take an argument but only read. Any other pragma with one sets a value.
 READ_PRAGMAS = frozenset(
@@ -73,9 +97,78 @@ class Question:
 
 class Inbox(Protocol):
     prefix: str
+    checked: bool
 
     def questions(self) -> Iterable[Question]: ...
-    def answer(self, id: str, answer: str) -> None: ...
+    def answer(self, id: str, answer: str) -> str | None: ...
+
+
+class CronItem(TypedDict):
+    id: str
+    kind: str
+    agent_id: str
+    title: str
+    status: str
+    body: str
+    last_run: str | None
+    next_run: str | None
+
+
+class Inboxes:
+    """All registered inbox sources, shared by the service and plugin tools."""
+
+    def __init__(self, extensions):
+        self._extensions = extensions
+        self._lock = threading.RLock()
+
+    def matches(self, key):
+        return isinstance(key, str) and any(
+            key.startswith(prefix) for prefix in self._extensions.sources
+        )
+
+    def questions(self, issues, only=None):
+        with self._lock:
+            found = list(self._extensions.questions(issues, only))
+        record_items(question["id"] for question in found)
+        return found
+
+    def answer(self, key, answer):
+        ext = self._extensions
+        prefix = next(
+            (
+                prefix
+                for prefix in ext.sources
+                if isinstance(key, str) and key.startswith(prefix)
+            ),
+            None,
+        )
+        if prefix is None:
+            raise Refuse(ext.cfg.msg["reply"])
+        source = ext.sources[prefix]
+        with self._lock:
+            try:
+                ext.check("", answer, secrets=source.checked)
+            except Refuse:
+                raise
+            except Exception as error:  # noqa: BLE001
+                refusal = Refuse(ext.cfg.msg["unavailable"])
+                refusal.audit_kind = exception_kind(error)
+                raise refusal from None
+            try:
+                issues = {}
+                questions = self.questions(issues, key)
+                if issues:
+                    raise Refuse(ext.cfg.msg["source"])
+                if not any(q["id"] == key for q in questions):
+                    raise Refuse(ext.cfg.msg["reply"])
+                result = ext.answer(source, key, answer)
+            except Refuse:
+                raise
+            except Exception:  # noqa: BLE001
+                raise Refuse(ext.cfg.msg["source"]) from None
+        if result is not None and not isinstance(result, str):
+            raise Refuse(ext.cfg.msg["unconfirmed"])
+        return "done" if result is None else result
 
 
 @dataclass(frozen=True)
@@ -235,6 +328,18 @@ class CallTimeout(TimeoutError):
     """The relay stopped waiting. The plugin call itself may still be running."""
 
 
+class _PluginFailure(Exception):
+    """An error of plugin code that must not act on the relay itself.
+
+    SystemExit and KeyboardInterrupt would end the event loop, CancelledError
+    would pass for a cancelled request and StopIteration cannot enter a future.
+    """
+
+    def __init__(self, error):
+        self.audit_kind = exception_kind(error)
+        super().__init__(self.audit_kind)
+
+
 class _Call:
     def __init__(self, fn):
         self._fn = fn
@@ -259,6 +364,15 @@ class _Call:
         if self._error is not None:
             raise self._error
         return self._value
+
+    def outcome(self):
+        """The finished call's value, or its error as an ordinary exception."""
+        try:
+            return self.result(0)
+        except BaseException as error:
+            if isinstance(error, Exception) and not isinstance(error, StopIteration):
+                raise
+            raise _PluginFailure(error) from None
 
 
 class _PluginThread:
@@ -321,7 +435,7 @@ def _validate_message(cfg, key, value):
 
 
 class Context:
-    def __init__(self, cfg, config_path, root, tasks, entry):
+    def __init__(self, cfg, config_path, root, tasks, entry, extensions):
         self._cfg = cfg
         self._config_path = Path(config_path)
         self._declared = frozenset(entry.secrets)
@@ -330,6 +444,7 @@ class Context:
         self._data_dir = None
         self._ready = False
         self._tasks = tasks
+        self._extensions = extensions
         self.profiles = profiles.Profiles(cfg)
 
     @property
@@ -343,6 +458,34 @@ class Context:
         if not self._ready:
             raise RuntimeError("plugins.context")
         return self._tasks
+
+    @property
+    def inbox(self):
+        if not self._ready:
+            raise RuntimeError("plugins.context")
+        return self._extensions.inboxes
+
+    def cron(self, issues=None):
+        return self._extensions.cron_items(issues)
+
+    async def run(self, label, fn, *args):
+        kind = None
+        try:
+            result = await self._extensions.call_plugin_tool(fn, *args)
+            if not isinstance(result, dict):
+                raise TypeError("plugins.tools.result")
+        except asyncio.CancelledError:
+            raise
+        except Refuse as error:
+            result, kind = {"error": str(error)}, exception_kind(error)
+        except BaseException as error:  # noqa: BLE001
+            result, kind = (
+                {"error": self._cfg.msg["unavailable"]},
+                exception_kind(error),
+            )
+        if not record_outcome(result, kind):
+            audit(label, kind or result_kind(result), known_id(result.get("id")))
+        return result
 
     def secret(self, name):
         if not isinstance(name, str) or name == "API_KEY" or name not in self._declared:
@@ -372,6 +515,79 @@ def _signature(fn, *args, key):
         inspect.signature(fn).bind(*args)
     except (TypeError, ValueError):
         raise ValueError(key) from None
+
+
+def _accepts_str(annotation):
+    if annotation is Any or annotation is object or annotation is str:
+        return True
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _accepts_str(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        return any(_accepts_str(arg) for arg in get_args(annotation))
+    return False
+
+
+def _supported_annotation(annotation):
+    if annotation is Any or annotation is object:
+        return True
+    if annotation is None or annotation is NoneType:
+        return True
+    if annotation in (str, int, float, bool):
+        return True
+    if annotation in (list, dict, Mapping):
+        return True
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _supported_annotation(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        return all(_supported_annotation(arg) for arg in get_args(annotation))
+    if origin is Literal:
+        return all(
+            isinstance(value, (str, int, float, bool)) or value is None
+            for value in get_args(annotation)
+        )
+    if origin is list:
+        args = get_args(annotation)
+        return not args or _supported_annotation(args[0])
+    if origin in (dict, Mapping):
+        args = get_args(annotation)
+        if not args:
+            return True
+        key, value = args
+        return _accepts_str(key) and _supported_annotation(value)
+    return False
+
+
+def _allows_error(annotation):
+    """Whether it is dict[str, T] with a T that accepts the text of an error."""
+    args = get_args(annotation)
+    return get_origin(annotation) is dict and len(args) == 2 and _accepts_str(args[1])
+
+
+def _validate_tool(fn):
+    try:
+        signature = inspect.signature(fn)
+        hints = get_type_hints(fn, include_extras=True)
+    except Exception:  # noqa: BLE001
+        raise ValueError("plugins.tools") from None
+    for parameter in signature.parameters.values():
+        if parameter.annotation is inspect.Parameter.empty:
+            continue
+        annotation = hints.get(parameter.name, parameter.annotation)
+        if not _supported_annotation(annotation):
+            raise ValueError("plugins.tools")
+    if signature.return_annotation is inspect.Signature.empty:
+        raise ValueError("plugins.tools")
+    if not _allows_error(hints.get("return", signature.return_annotation)):
+        raise ValueError("plugins.tools")
+    try:
+        metadata = Tool.from_function(fn).fn_metadata
+    except Exception:  # noqa: BLE001
+        raise ValueError("plugins.tools") from None
+    if metadata.output_schema is None or metadata.wrap_output:
+        # The result, and with it an error, would not reach clients as it is.
+        raise ValueError("plugins.tools")
 
 
 def _schema_objects(db):
@@ -446,6 +662,8 @@ class Extensions:
         self.destinations: dict[str, Destination] = {}
         self.turns: TurnPolicy | None = None
         self.contexts: list[Context] = []
+        self.tool_fns: dict[str, Callable] = {}
+        self.inboxes = Inboxes(self)
         path = path or Path.home() / ".config/hermes-mcp-relay/config.toml"
         root = root or Path.home() / ".local/state/hermes-mcp-relay"
         self.root = Path(root)
@@ -457,7 +675,7 @@ class Extensions:
         names = set()
         plugins_root = self.root / "plugins"
         for entry in cfg.plugins:
-            context = Context(cfg, path, root, self._tasks, entry)
+            context = Context(cfg, path, root, self._tasks, entry, self)
             factory = _factory(entry.use)
             try:
                 plugin = factory(context)
@@ -508,6 +726,7 @@ class Extensions:
                 self.checks.append(check)
             for inbox in plugin.inboxes:
                 prefix = getattr(inbox, "prefix", None)
+                checked = getattr(inbox, "checked", None)
                 if (
                     not isinstance(prefix, str)
                     or not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,32}", prefix)
@@ -517,6 +736,8 @@ class Extensions:
                     )
                 ):
                     raise ValueError("plugins.inboxes.prefix")
+                if not isinstance(checked, bool):
+                    raise ValueError("plugins.inboxes")  # noqa: TRY004
                 questions = getattr(inbox, "questions", None)
                 answer = getattr(inbox, "answer", None)
                 if not callable(questions) or not callable(answer):
@@ -524,6 +745,18 @@ class Extensions:
                 _signature(questions, key="plugins.inboxes")
                 _signature(answer, "", "", key="plugins.inboxes")
                 self.sources[prefix] = inbox
+            for fn in plugin.tools:
+                name = getattr(fn, "__name__", None)
+                if (
+                    not callable(fn)
+                    or not isinstance(name, str)
+                    or not TOOL_NAME.fullmatch(name)
+                    or name in self.tool_fns
+                    or (cfg.tools.builtin and name in BUILTIN_TOOL_NAMES)
+                ):
+                    raise ValueError("plugins.tools")
+                _validate_tool(fn)
+                self.tool_fns[name] = fn
             if plugin.turns is not None:
                 if self.turns is not None:
                     raise ValueError("plugins.turns")
@@ -557,8 +790,6 @@ class Extensions:
         ):
             if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
                 raise ValueError(key)  # noqa: TRY004
-        if plugin.tools:
-            raise ValueError("plugins.tools")
         for destination in plugin.destinations:
             name = getattr(destination, "name", None)
             if not isinstance(name, str) or not PLUGIN_NAME.fullmatch(name):
@@ -688,7 +919,6 @@ class Extensions:
         """Run a plugin function for an MCP request within the time limit.
 
         A timed-out call keeps its thread and can overlap with later calls.
-        SystemExit and the like must not reach the event loop.
         """
         timeout = PLUGIN_TIMEOUT
         if self.deadline is not None:
@@ -696,18 +926,16 @@ class Extensions:
             if timeout <= 0:
                 raise CallTimeout()
         call = _Call(fn)
-        threading.Thread(target=call.run, daemon=True).start()
-        try:
-            return call.result(timeout)
-        except (KeyboardInterrupt, Exception):
-            raise
-        except BaseException:  # noqa: BLE001
-            raise ValueError() from None
+        threading.Thread(target=share_audit(call.run), daemon=True).start()
+        if not call.wait(timeout):
+            raise CallTimeout()
+        return call.outcome()
 
-    def check(self, agent, text):
+    def check(self, agent, text, *, secrets=True):
         if not text.strip() or "\0" in text:
             raise Refuse(self.cfg.msg["invalid"])
-        check_secrets(self.cfg, text)
+        if secrets:
+            check_secrets(self.cfg, text)
         for check in self.checks:
             refusal = self._call(lambda check=check: check(agent, text))
             if refusal is not None:
@@ -717,10 +945,81 @@ class Extensions:
 
     def answer(self, source, key, answer):
         try:
-            self._call(lambda: source.answer(key, answer))
+            return self._call(lambda: source.answer(key, answer))
         except CallTimeout:
             # The source may have stored the answer, or may still do so.
             raise Refuse(self.cfg.msg["unconfirmed"]) from None
+
+    def cron_items(self, issues=None):
+        for agent in self.cfg.scheduled:
+            try:
+                if profiles.exists(self.cfg, agent):
+                    yield from profiles.cron(self.cfg, agent)
+            except profiles.READ_ERRORS:
+                if issues is not None:
+                    issues["cron/" + agent] = self.cfg.msg["profile"]
+                else:
+                    LOG.warning("cron unavailable %s", agent)
+
+    def _check_deadline(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise CallTimeout()
+
+    async def _finished(self, future):
+        """Wait within the shutdown deadline, or cancel the future.
+
+        The result stays in the future: a CancelledError raised here always
+        means that the caller is being cancelled.
+        """
+        try:
+            while not future.done():
+                self._check_deadline()
+                await asyncio.wait((future,), timeout=0.05)
+        finally:
+            if not future.done():
+                future.cancel()
+
+    async def run_in_thread(self, fn):
+        self._check_deadline()
+        call = _Call(fn)
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        def work():
+            call.run()
+
+            def finish():
+                if not future.done():
+                    future.set_result(None)
+
+            try:
+                loop.call_soon_threadsafe(finish)
+            except RuntimeError:
+                # The event loop closed after the caller stopped waiting.
+                pass
+
+        threading.Thread(target=share_audit(work), daemon=True).start()
+        await self._finished(future)
+        return call.outcome()
+
+    async def call_plugin_tool(self, fn, *args, **kwargs):
+        if inspect.iscoroutinefunction(fn):
+            self._check_deadline()
+
+            async def invoke():
+                try:
+                    return await fn(*args, **kwargs)
+                except (Refuse, asyncio.CancelledError):
+                    raise
+                except BaseException as error:  # noqa: BLE001
+                    raise _PluginFailure(error) from None
+
+            task = asyncio.create_task(invoke())
+            await self._finished(task)
+            if task.cancelled():
+                raise _PluginFailure(asyncio.CancelledError())
+            return task.result()
+        return await self.run_in_thread(lambda: fn(*args, **kwargs))
 
     def questions(self, issues, only=None):
         for prefix, source in self.sources.items():
@@ -738,6 +1037,8 @@ class Extensions:
                         or not isinstance(q.body, str)
                     ):
                         raise ValueError()
+                    if only is not None and q.id != only:
+                        continue
                     items[q.id] = {
                         "id": q.id,
                         "kind": "inbox",

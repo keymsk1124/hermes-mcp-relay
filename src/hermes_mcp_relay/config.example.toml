@@ -18,12 +18,16 @@ turn_timeout_minutes = 60
 
 [cron]
 agents = []
+silent_texts = []
 
 [checks]
 secrets = true
 
 [log]
 file = ""  # Optional rotating log file
+
+[tools]
+builtin = true  # Set to false to expose only plugin tools
 
 # [[plugins]]
 # use = "hermes_mcp_relay.destinations:webhook"

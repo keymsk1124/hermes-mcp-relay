@@ -16,6 +16,7 @@ class ExampleInbox:
     """In-memory demo. A real source should atomically close questions in its store."""
 
     prefix = "review-"
+    checked = True
 
     def __init__(self):
         self.answers: dict[str, str] = {}

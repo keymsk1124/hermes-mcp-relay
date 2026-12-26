@@ -1,6 +1,5 @@
 import hashlib
 import json
-from threading import Lock
 
 from . import profiles
 from .ledger import FINISHED
@@ -16,7 +15,6 @@ class Service:
         self.cfg = cfg
         self.ledger = ledger
         self.extensions = extensions
-        self.inbox_lock = Lock()
         # Tasks with a live process, which can outlast a cancelled task's status.
         self.occupied = list
 
@@ -146,15 +144,9 @@ class Service:
                     "queued": row["queued"],
                 }
         if kind in ("all", "cron"):
-            for agent in self.cfg.scheduled:
-                try:
-                    if profiles.exists(self.cfg, agent):
-                        yield from profiles.cron(self.cfg, agent)
-                except profiles.READ_ERRORS:
-                    issues["cron/" + agent] = self.msg["profile"]
+            yield from self.extensions.cron_items(issues)
         if kind in ("all", "inbox"):
-            with self.inbox_lock:
-                yield from self.extensions.questions(issues, only)
+            yield from self.extensions.inboxes.questions(issues, only)
 
     def listing(self, kind="all", since=None):
         issues = {}
@@ -196,23 +188,9 @@ class Service:
         raise Refuse(next(iter(issues.values()), self.msg["result"]))
 
     def reply(self, key, answer, turn=None):
-        for prefix, source in self.extensions.sources.items():
-            if key.startswith(prefix):
-                with self.inbox_lock:
-                    self.extensions.check("", answer)
-                    try:
-                        issues = {}
-                        questions = list(self.extensions.questions(issues, key))
-                        if issues:
-                            raise Refuse(self.msg["source"])
-                        if not any(q["id"] == key for q in questions):
-                            raise Refuse(self.msg["reply"])
-                        self.extensions.answer(source, key, answer)
-                    except Refuse:
-                        raise
-                    except Exception:  # noqa: BLE001
-                        raise Refuse(self.msg["source"]) from None
-                return {"id": key, "status": "done"}
+        if self.extensions.inboxes.matches(key):
+            status = self.extensions.inboxes.answer(key, answer)
+            return {"id": key, "status": status}
         with self.ledger.transaction() as db:
             row = db.execute(
                 "select * from tasks where id=? and hidden=0", (key,)
