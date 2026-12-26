@@ -826,6 +826,90 @@ def test_signal_stops_workers_then_plugins(isolated, sig):
     asyncio.run(scenario())
 
 
+def test_sigterm_during_slow_destination_stops_before_next_send(isolated):
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        log = isolated / "destination.log"
+        (isolated / "sample_slow_destination.py").write_text(
+            textwrap.dedent(
+                """
+                import time
+                from pathlib import Path
+                from typing import Any
+                from hermes_mcp_relay.plugins import Plugin
+
+                def create(ctx):
+                    log = Path(ctx.settings["log"])
+
+                    def write(message):
+                        with log.open("a") as out:
+                            out.write(message + "\\n")
+
+                    class Sink:
+                        name = "slow_sink"
+                        give_up_after = 60
+
+                        def target(self):
+                            return "local"
+
+                        def send(self, notice):
+                            write("send start " + notice.id)
+                            time.sleep(2)
+                            write("send end " + notice.id)
+                            return "sent"
+
+                    def queue() -> dict[str, Any]:
+                        with ctx.tasks.transaction() as db:
+                            for index in range(4):
+                                item = ctx.tasks.accept(
+                                    db,
+                                    request_id=f"queued-{index}",
+                                    signature=f"sig-{index}",
+                                    agent="default",
+                                    title=f"task-{index}",
+                                    body="body",
+                                )
+                                ctx.tasks.finish(db, item, "done", "ok")
+                        return {"count": 4}
+
+                    return Plugin(
+                        name="sample_slow_destination",
+                        tools=[queue],
+                        destinations=[Sink()],
+                        stop=lambda: write("stop"),
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + f"""
+[[plugins]]
+use = "sample_slow_destination:create"
+[plugins.settings]
+log = {json.dumps(str(log))}
+"""
+        )
+        async with running(path, url, key) as (process, session):
+            assert await call(session, "queue") == {"count": 4}
+            for _ in range(200):
+                if log.exists() and "send start " in log.read_text():
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                raise AssertionError(log.read_text() if log.exists() else "no log")
+            process.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), 8)
+            assert process.returncode == 0
+        lines = log.read_text().splitlines()
+        starts = [line for line in lines if line.startswith("send start ")]
+        assert len(starts) == 1
+        assert any(line.startswith("send end ") for line in lines)
+        assert lines[-1] == "stop"
+
+    asyncio.run(scenario())
+
+
 def test_worker_exception_continues_and_log_file(isolated):
     async def scenario():
         path, url, key, _ = setup(isolated)

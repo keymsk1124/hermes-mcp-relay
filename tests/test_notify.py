@@ -1271,6 +1271,121 @@ def test_pausing_beta_preserves_alpha_pending_and_window(isolated, monkeypatch):
     assert len(alpha_lines) == 2
 
 
+def test_resuming_beta_preserves_alpha_window(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    plugins = (
+        write_fake_plugin(mod, log, "alpha")
+        + "\n"
+        + write_fake_plugin(mod, log, "beta")
+    )
+    path, _ = setup_config(isolated, plugins)
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    base = int(time.time()) + 1000
+    worker.tick(base)
+    active = [False]
+    original_beta = worker.destinations["beta"].target
+    worker.destinations["beta"].target = lambda: original_beta() if active[0] else None
+    worker.tick(base + 10)
+    active[0] = True
+    worker.tick(base + 30)
+    with closing(sqlite3.connect(worker.store)) as db:
+        windows = dict(db.execute("select destination,start from window").fetchall())
+        enabled = dict(db.execute("select destination,enabled from window").fetchall())
+    assert windows["alpha"] == int(base)
+    assert enabled == {"alpha": 1, "beta": 1}
+
+
+def test_retry_defer_preserves_alpha_due(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    plugins = (
+        write_fake_plugin(mod, log, "alpha", mode="busy")
+        + "\n"
+        + write_fake_plugin(mod, log, "beta", mode="busy")
+    )
+    path, _ = setup_config(isolated, plugins)
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    base = int(time.time()) + 100
+    worker.tick(base)
+    record(ledger, TASK, 0, "done", base + 1)
+    worker.tick(base + 1)
+    with closing(sqlite3.connect(worker.store)) as db, db:
+        db.execute("update notices set due=? where destination='alpha'", (base + 100,))
+
+    def broken(item, event=None):
+        raise ValueError("read error")
+
+    monkeypatch.setattr(worker, "active", broken)
+    worker.tick(base + 31)
+    with closing(sqlite3.connect(worker.store)) as db:
+        due = dict(db.execute("select destination,due from notices").fetchall())
+    assert due["alpha"] == base + 100
+    assert due["beta"] == base + 61
+
+
+def test_inactive_result_preserves_alpha_row(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    plugins = (
+        write_fake_plugin(mod, log, "alpha", mode="busy")
+        + "\n"
+        + write_fake_plugin(mod, log, "beta", mode="busy")
+    )
+    path, _ = setup_config(isolated, plugins)
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    base = int(time.time()) + 100
+    worker.tick(base)
+    record(ledger, TASK, 0, "done", base + 1)
+    worker.tick(base + 1)
+    with closing(sqlite3.connect(worker.store)) as db, db:
+        db.execute("update notices set due=? where destination='alpha'", (base + 100,))
+    monkeypatch.setattr(worker, "active", lambda item, event=None: False)
+    worker.tick(base + 31)
+    with closing(sqlite3.connect(worker.store)) as db:
+        results = dict(db.execute("select destination,result from notices").fetchall())
+    assert results == {"alpha": "pending", "beta": "inactive"}
+
+
+def test_first_try_preserves_alpha_row(isolated, monkeypatch):
+    mod = module(isolated, monkeypatch, FAKE)
+    log = isolated / "sent.log"
+    plugins = (
+        write_fake_plugin(mod, log, "alpha", mode="busy")
+        + "\n"
+        + write_fake_plugin(mod, log, "beta", mode="busy")
+    )
+    path, _ = setup_config(isolated, plugins)
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    base = int(time.time()) + 100
+    worker.tick(base)
+    record(ledger, TASK, 0, "done", base + 1)
+    worker.tick(base + 1)
+    with closing(sqlite3.connect(worker.store)) as db, db:
+        db.execute("update notices set due=? where destination='alpha'", (base + 100,))
+        db.execute(
+            """update notices set first_try=null,due=?
+               where destination='beta'""",
+            (base + 10,),
+        )
+    worker.tick(base + 10)
+    with closing(sqlite3.connect(worker.store)) as db:
+        first = dict(db.execute("select destination,first_try from notices").fetchall())
+    assert first == {"alpha": base + 1, "beta": base + 10}
+
+
 def test_rejects_newer_notify_store_version(isolated):
     path, _ = setup_config(isolated, write_webhook_plugins())
     cfg = config.load(path)
@@ -1280,6 +1395,27 @@ def test_rejects_newer_notify_store_version(isolated):
         db.execute("pragma user_version = 2")
     with pytest.raises(ValueError, match="notify version"):
         notify.Notifier(cfg, path, ledger, extensions)
+
+
+def test_no_destinations_rejects_newer_notify_store_version(isolated):
+    path, _ = setup_config(isolated, "")
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    now = int(time.time())
+    old_store(
+        ledger,
+        notices=[("once", TASK, "done", now, "sent", 1, now, now)],
+        window=(now - 100, 1),
+    )
+    with closing(sqlite3.connect(ledger.root / "notify.sqlite")) as db, db:
+        db.execute("pragma user_version = 2")
+    with pytest.raises(ValueError, match="notify version"):
+        notify.Notifier(cfg, path, ledger, extensions)
+    with closing(sqlite3.connect(ledger.root / "notify.sqlite")) as db:
+        assert db.execute("pragma user_version").fetchone()[0] == 2
+        assert db.execute("select count(*) from notices").fetchone()[0] == 1
+        assert db.execute("select count(*) from window").fetchone()[0] == 1
 
 
 def test_notify_false_is_not_sent(isolated, monkeypatch):
