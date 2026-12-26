@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from test_http import call, post_tool, running, setup, wait_file
 
-from hermes_mcp_relay import config, lane, runner
+from hermes_mcp_relay import config, lane, notify, runner
 from hermes_mcp_relay.ledger import Ledger
 from hermes_mcp_relay.messages import EN
 from hermes_mcp_relay.plugins import (
@@ -1171,6 +1171,87 @@ use = "sample_both:create"
             "stop",
         ]
         assert f"tool submit_task ok {task['id']}" in log.read_text()
+
+    asyncio.run(scenario())
+
+
+def test_one_plugin_provides_tools_and_destinations(isolated):
+    """A plugin tool creates an event and the same plugin's destination receives it."""
+
+    async def scenario():
+        path, url, key, _ = setup(isolated)
+        delivered = isolated / "delivered"
+        (isolated / "sample_tools_destination.py").write_text(
+            textwrap.dedent(
+                """
+                from pathlib import Path
+                from typing import Any
+                from hermes_mcp_relay.plugins import Plugin
+
+                DELIVERED = Path.home() / "delivered"
+
+                class Sink:
+                    name = "local_sink"
+                    give_up_after = 60
+
+                    def target(self):
+                        return "local"
+
+                    def send(self, notice):
+                        with DELIVERED.open("a") as out:
+                            out.write(
+                                f"{notice.id} {notice.event} {notice.once}\\n"
+                            )
+                        return "sent"
+
+                def create(ctx):
+                    def emit(request_id: str) -> dict[str, Any]:
+                        with ctx.tasks.transaction() as db:
+                            item = ctx.tasks.accept(
+                                db,
+                                request_id=request_id,
+                                signature=request_id,
+                                agent="default",
+                                title="emit",
+                                body="body",
+                            )
+                            ctx.tasks.finish(db, item, "done", "ok")
+                        return {"id": item}
+
+                    return Plugin(
+                        name="sample_tools_destination",
+                        tools=[emit],
+                        destinations=[Sink()],
+                    )
+                """
+            )
+        )
+        path.write_text(
+            path.read_text()
+            + """
+[tools]
+builtin = false
+
+[[plugins]]
+use = "sample_tools_destination:create"
+"""
+        )
+        async with running(path, url, key) as (process, session):
+            listed = (await session.list_tools()).tools
+            assert [tool.name for tool in listed] == ["emit"]
+            task = await call(session, "emit", request_id="emit-1")
+            assert set(task) == {"id"}
+            for _ in range(200):
+                if delivered.exists():
+                    break
+                await asyncio.sleep(0.05)
+            assert delivered.exists()
+            assert delivered.read_text().splitlines() == [
+                f"{task['id']} done {notify.once_for(('task', task['id'], 0))}"
+            ]
+            process.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(process.wait(), 5)
+            assert process.returncode == 0
 
     asyncio.run(scenario())
 

@@ -162,8 +162,13 @@ class Ledger:
 
         A cancelled task never produces a notification, regardless of notify.
         notify=False records the event as silent instead of sending it.
+        Finishing from needs_reply records silent: the question already carries
+        that turn's notification, and a pending question must not arrive later.
         """
         now = time.time()
+        prior = db.execute("select status from tasks where id=?", (id,)).fetchone()
+        if prior is None:
+            return
         query = """update tasks set status=?,result=?,changed=?,
                    session=coalesce(?,session)
                    where id=? and status in ('queued','running','needs_reply')"""
@@ -176,7 +181,9 @@ class Ledger:
         row = db.execute("select turn from tasks where id=?", (id,)).fetchone()
         if status == "cancelled":
             event = "cancelled"
-        elif notify:
+        elif notify and not (
+            prior["status"] == "needs_reply" and status in ("done", "failed")
+        ):
             event = "question" if status == "needs_reply" else status
         else:
             event = "silent"

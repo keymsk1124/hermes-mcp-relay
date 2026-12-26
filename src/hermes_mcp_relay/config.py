@@ -137,10 +137,6 @@ class Checks(Strict):
     secrets: bool = True
 
 
-class Notify(Strict):
-    method: Literal["none", "webhook", "apps_script"] = "none"
-
-
 class Log(Strict):
     file: str = ""
 
@@ -162,7 +158,6 @@ class Config(Strict):
     agents: Agents = Agents()
     cron: Cron = Cron()
     checks: Checks = Checks()
-    notify: Notify = Notify()
     log: Log = Log()
     tools: Tools = Tools()
     plugins: list[PluginEntry] = []

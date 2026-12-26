@@ -488,7 +488,6 @@ def test_duplicate_inbox_prefix(isolated, monkeypatch):
     ("field", "key"),
     [
         ("turns", "plugins.turns"),
-        ("destinations", "plugins.destinations"),
     ],
 )
 def test_reject_unimplemented_fields(isolated, monkeypatch, field, key):
@@ -1708,21 +1707,19 @@ def test_notify_reads_declared_plugin_secret_names(isolated):
         [agents]
         allow = ["default"]
 
-        [notify]
-        method = "none"
-
         [[plugins]]
-        use = "sample_missing:create"
-        secrets = ["SAMPLE_TOKEN"]
+        use = "hermes_mcp_relay.destinations:webhook"
+        secrets = ["NOTIFY_URL", "NOTIFY_KEY"]
         """,
     )
-    write_secrets(isolated, "SAMPLE_TOKEN=one\n")
+    write_secrets(isolated)
     cfg = config.load(path)
     root = isolated / "state"
     root.mkdir(mode=0o700)
-    worker = notify.Notifier(cfg, path, Ledger(root))
-    result, _ = worker.destination()
-    assert result == ("none", "", "")
+    extensions = Extensions(cfg, path=path, root=root)
+    worker = notify.Notifier(cfg, path, Ledger(root), extensions)
+    assert list(worker.destinations) == ["webhook"]
+    assert worker.destinations["webhook"].target() is None
 
 
 def run_cli(isolated, *args):

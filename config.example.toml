@@ -23,15 +23,28 @@ silent_texts = []
 [checks]
 secrets = true
 
-[notify]
-method = "none"
-
 [log]
 file = ""  # Optional rotating log file
 
 [tools]
 builtin = true  # Set to false to expose only plugin tools
 
+# [[plugins]]
+# use = "hermes_mcp_relay.destinations:webhook"
+# secrets = ["WEBHOOK_URL", "WEBHOOK_KEY"]
+# [plugins.settings]
+# name = "ops_webhook"
+# url_secret = "WEBHOOK_URL"
+# key_secret = "WEBHOOK_KEY"
+#
+# [[plugins]]
+# use = "hermes_mcp_relay.destinations:apps_script"
+# secrets = ["APPS_URL", "APPS_KEY"]
+# [plugins.settings]
+# name = "ops_apps_script"
+# url_secret = "APPS_URL"
+# key_secret = "APPS_KEY"
+#
 # [[plugins]]
 # use = "module:factory"
 # secrets = ["EXAMPLE_TOKEN"]
