@@ -1158,6 +1158,17 @@ allow = ["default"]
     assert rows == [("webhook", once, "sent")]
 
 
+def test_no_destinations_does_not_create_notify_store(isolated):
+    path, _ = setup_config(isolated, "")
+    cfg = config.load(path)
+    extensions = Extensions(cfg, path=path, root=isolated / "state")
+    ledger = Ledger(isolated)
+    worker = notify.Notifier(cfg, path, ledger, extensions)
+    assert not (ledger.root / "notify.sqlite").exists()
+    worker.tick(time.time())
+    assert not (ledger.root / "notify.sqlite").exists()
+
+
 def test_stale_destination_rows_removed_and_return_starts_fresh(isolated, monkeypatch):
     mod = module(isolated, monkeypatch, FAKE)
     log = isolated / "sent.log"
@@ -1978,12 +1989,30 @@ def test_cron_silent_texts_are_not_notified(scheduled, isolated):
     assert [(item, event) for item, event, _, _ in events] == [("job-" + JOB, "silent")]
     path = isolated / "config.toml"
     config.init(path)
-    worker = notify.Notifier(cfg, path, Ledger(isolated))
+    sent = []
+
+    class Sink:
+        name = "local_sink"
+        give_up_after = 60
+
+        def target(self):
+            return "local"
+
+        def send(self, notice):
+            sent.append(notice)
+            return "sent"
+
+    worker = notify.Notifier(cfg, path, Ledger(isolated), {"local_sink": Sink()})
+    now = time.time() + 30
     with closing(sqlite3.connect(worker.store)) as db:
-        worker.collect(db, 0, time.time() + 30)
+        worker.collect(db, 0, now)
         db.commit()
-        rows = db.execute("select item,event,result from notices").fetchall()
-    assert rows == [("job-" + JOB, "silent", "silent")]
+        rows = db.execute(
+            "select destination,item,event,result from notices"
+        ).fetchall()
+    assert rows == [("local_sink", "job-" + JOB, "silent", "silent")]
+    worker.tick(now)
+    assert sent == []
 
 
 def test_cron_silent_texts_do_not_silence_other_output(scheduled):

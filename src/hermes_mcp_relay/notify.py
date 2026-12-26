@@ -144,30 +144,21 @@ class Notifier:
     def _init_store(self):
         if not self.destinations:
             if not self.store.exists():
-                with closing(
-                    sqlite3.connect(
-                        self.store, timeout=BUSY_TIMEOUT, isolation_level=None
-                    )
-                ) as db:
-                    db.execute("begin immediate")
-                    try:
-                        self._create_tables(db)
-                        db.execute(f"pragma user_version = {SCHEMA_VERSION}")
-                        db.execute("commit")
-                    except BaseException:
-                        if db.in_transaction:
-                            db.execute("rollback")
-                        raise
                 return
             with closing(
                 sqlite3.connect(self.store, timeout=BUSY_TIMEOUT, isolation_level=None)
             ) as db:
+                version = db.execute("pragma user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:
+                    raise ValueError("notify version")
+                if version < SCHEMA_VERSION:
+                    return
                 db.execute("begin immediate")
                 try:
                     version = db.execute("pragma user_version").fetchone()[0]
                     if version > SCHEMA_VERSION:
                         raise ValueError("notify version")
-                    if version == SCHEMA_VERSION:
+                    if version >= SCHEMA_VERSION:
                         db.execute("delete from notices")
                         db.execute("delete from window")
                     db.execute("commit")
@@ -317,9 +308,7 @@ class Notifier:
 
     def collect(self, db, cutoff, now, baseline=False, destinations=None):
         names = (
-            list(destinations)
-            if destinations is not None
-            else (list(self.destinations) or [""])
+            list(destinations) if destinations is not None else list(self.destinations)
         )
         for destination in names:
             seen = {
