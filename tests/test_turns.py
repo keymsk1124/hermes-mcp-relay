@@ -791,7 +791,7 @@ def test_stop_before_launch_keeps_the_request(service, lanes, isolated, step):
     assert finish(lanes(), service, key)["status"] == "done"
 
 
-def test_stop_before_judge_leaves_the_result(service, lanes, monkeypatch):
+def test_stop_before_judge_leaves_the_result(service, lanes):
     stop = threading.Event()
     policy = Policy()
     worker = lanes(policy, stop)
@@ -805,14 +805,17 @@ def test_stop_before_judge_leaves_the_result(service, lanes, monkeypatch):
         stop.set()
         return original(*args)
 
-    monkeypatch.setattr(lane, "assess", slow)
-    worker.cycle()
+    # Restore assess without undoing the isolated HOME and PATH on restart.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(lane, "assess", slow)
+        worker.cycle()
     assert "judge" not in policy.steps()
     assert row_of(service, key)["status"] == "running"
     assert f"{key}.json" in runs(service)
-    monkeypatch.undo()
     later = Policy()
-    assert finish(lanes(later), service, key)["result"] == ANSWER
+    restarted = lanes(later)
+    assert restarted.command == worker.command
+    assert finish(restarted, service, key)["result"] == ANSWER
     assert later.steps() == ["judge"]
 
 
