@@ -1,0 +1,21 @@
+# Replace the profile names and the model endpoint. Add MUSE_MODEL_KEY
+# to secrets.env (mode 0600), alongside the relay's API_KEY.
+[server]
+language = "ja"
+
+[agents]
+allow = ["editor", "brief"]
+default = "editor"
+
+[tools]
+builtin = false
+
+[[plugins]]
+use = "hermes_mcp_relay.muse:create"
+secrets = ["MUSE_MODEL_KEY"]
+
+[plugins.settings]
+provider = "example"
+model = "example-model"
+base_url = "https://model.example/v1"
+# google_origin = "https://relay.example"
