@@ -42,7 +42,7 @@ def create(ctx: Context) -> Plugin:
             )
         ):
             raise ValueError("plugins.settings")
-        key = "MUSE_MODEL_KEY"
+        key = policy.MODEL_KEY
         if not re.fullmatch(r"[A-Za-z0-9._~+/=:-]+", ctx.secret(key)):
             raise ValueError("plugins.secrets")
         host.model = {

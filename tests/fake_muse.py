@@ -1,6 +1,7 @@
 """Temporary offline Hermes CLI for the installed-package Muse tests."""
 
 import json
+import secrets
 import shutil
 import sys
 from pathlib import Path
@@ -26,6 +27,23 @@ elif args[:2] == ["profile", "export"]:
     Path(args[4]).write_text("private archive")
 elif args[:2] == ["profile", "delete"]:
     shutil.rmtree(profiles / args[2])
+elif args[2] == "cron":
+    path = profiles / args[1] / "cron/jobs.json"
+    jobs = json.loads(path.read_text())["jobs"]
+    if args[3] == "create":
+        jobs.append(
+            {
+                "id": secrets.token_hex(6),
+                "name": args[args.index("--name") + 1],
+                "schedule": {"kind": "cron", "expr": args[4]},
+                "enabled": "--paused" not in args,
+            }
+        )
+    elif args[3] == "remove":
+        jobs.remove(next(j for j in jobs if j["id"] == args[4]))
+    else:
+        raise AssertionError(args)
+    path.write_text(json.dumps({"jobs": jobs}))
 elif args[2] == "chat":
     prompt = sys.stdin.read()
     assert "fixture-key" not in prompt

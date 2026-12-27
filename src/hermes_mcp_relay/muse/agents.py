@@ -851,19 +851,22 @@ def manage(action, agent_id, schedule, request_id):
         return listing(agent_id)
     refresh(agent_id)
     with cards.connect() as db:
-        uid = cards.active_agent(db, agent_id)["uid"]
+        uid = cards.agent_row(db, agent_id)["uid"]
     with operating(uid):
         return commit_manage(uid, action, agent_id, schedule)
 
 
-def decide_manage(db, action, agent_id, schedule):
-    row = cards.active_agent(db, agent_id)
+def decide_manage(db, uid, action, agent_id, schedule):
+    row = cards.agent_row(db, agent_id)
+    if row["uid"] != uid:
+        raise Refuse(MOVED)
+    _, native = profiles.binding(db, uid, pausing=action == "pause")
     data = json.loads(row["definition"])
+    if data["agent_id"] != agent_id:
+        raise Refuse(profiles.BAD)
     paused = bool(row["paused"])
     now = int(time.time())
     schedule_changed = action == "schedule" and schedule != data["schedule"]
-    if action != "pause":
-        profiles.check_features(data["features"])
     if action == "pause" and not paused:
         paused = True
     elif action == "resume" and paused:
@@ -883,14 +886,16 @@ def decide_manage(db, action, agent_id, schedule):
         "schedule": data["schedule"],
         "next_run": iso(stamp),
     }
-    pending, _ = google.connection(data["features"], agent_id)
-    if pending:
-        result.update(pending, paused=paused, next_run=None)
+    if google.ORIGIN:
+        pending, _ = google.connection(data["features"], agent_id)
+        if pending:
+            result.update(pending, paused=paused, next_run=None)
     if paused == bool(row["paused"]) and not schedule_changed:
         return {"idle": result}
     return {
         "action": action,
         "uid": row["uid"],
+        "native": native,
         "agent_id": agent_id,
         "data": data,
         "paused": paused,
@@ -901,18 +906,20 @@ def decide_manage(db, action, agent_id, schedule):
 def commit_manage(uid, action, agent_id, schedule):
     with google.GUARD:
         with cards.transaction() as db:
-            step = decide_manage(db, action, agent_id, schedule)
+            step = decide_manage(db, uid, action, agent_id, schedule)
             if "idle" in step:
                 return step["idle"]
-            _, native = profiles.binding(db, uid)
             plan = profiles.plan_of(
                 step["action"],
                 step["data"],
                 None,
-                old=native,
+                old=step["native"],
                 reschedule=True,
                 paused=step["paused"],
             )
+            if action == "pause":
+                # A schedule change on a paused profile also has cron.paused set.
+                plan["pause_version"] = step["native"]["version"] + 1
             db.execute(
                 """update muse_agents set definition=?,paused=?,version=version+1
                    where uid=?""",
@@ -957,7 +964,11 @@ def recover(*, retire=True):
             plan = json.loads(row["plan"])
             if not policy.current.allows(plan["name"]):
                 continue
-            if row["op"] != "retire":
+            if row["op"] == "edit" and "pause_version" in plan:
+                cards.check_agent_id(plan["name"])
+                with cards.connect() as db:
+                    profiles.check_pause_recovery(db, uid, plan)
+            elif row["op"] != "retire":
                 profiles.check_features(plan["features"])
             resume(row)
         except Exception as error:  # noqa: BLE001

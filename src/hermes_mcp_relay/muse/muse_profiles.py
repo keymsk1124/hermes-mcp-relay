@@ -440,11 +440,17 @@ def remove_google(home, servers, owner):
         drop(home, rel)
 
 
-def binding(db, uid, *, owner_only=False):
+def binding(db, uid, *, owner_only=False, pausing=False):
     """The profile for a ledger row, or why it must not run. owner_only is the proof
     that the folder is ours, which is all a delete needs."""
+    if db.execute("select 1 from muse_agent_ops where uid=?", (uid,)).fetchone():
+        raise Busy(BUSY)
+    return _profile(db, uid, owner_only=owner_only, pausing=pausing)
+
+
+def _profile(db, uid, *, owner_only=False, pausing=False):
     row = db.execute(
-        """select p.*,a.agent_id,a.definition,a.version from muse_native_profiles p
+        """select p.*,a.agent_id,a.definition,a.version,a.paused from muse_native_profiles p
            join muse_agents a on p.uid=a.uid where p.uid=? and a.archived_at is null""",
         (uid,),
     ).fetchone()
@@ -454,8 +460,6 @@ def binding(db, uid, *, owner_only=False):
         or not re.fullmatch("muse-[a-f0-9]{24}", row["generation"])
     ):
         raise Refuse(BAD)
-    if db.execute("select 1 from muse_agent_ops where uid=?", (uid,)).fetchone():
-        raise Busy(BUSY)
     p = PROFILES / row["agent_id"]
     # The folder's inode is not proof: a restore from backup changes it.
     if not proof(p, row["owner"]):
@@ -502,9 +506,10 @@ def binding(db, uid, *, owner_only=False):
         raise Refuse(BAD)
     # Hermes rewrote config.yaml, or an interrupted change left the keys of another
     # set of capabilities. Both are put right from the approved design.
-    if hashlib.sha256(raw).hexdigest() != row["config_hash"] or keys != key_names(
-        json.loads(row["definition"])["features"]
-    ):
+    # Check run permissions before reporting drift. Otherwise refresh could
+    # attempt a repair when the model or an integration has been disabled.
+    expected = key_names(json.loads(row["definition"])["features"], pausing=pausing)
+    if hashlib.sha256(raw).hexdigest() != row["config_hash"] or keys != expected:
         raise Drift(BAD)
     return p, row
 
@@ -541,8 +546,9 @@ def check_features(features):
         raise Refuse("この組み合わせには保護フックが必要です")
 
 
-def key_names(features):
-    check_features(features)
+def key_names(features, *, pausing=False):
+    if not pausing:
+        check_features(features)
     return policy.current.key_names(features) | (
         {"RELAY_MCP_CLIENT_SECRET"} if google_auth.needed(features) else set()
     )
@@ -627,6 +633,18 @@ def plan_of(action, data, made, *, old=None, reschedule, paused):
             "paused": bool(paused),
         }
     return plan
+
+
+def check_pause_recovery(db, uid, plan):
+    """Only the exact pending pause may finish without run permissions."""
+    _, row = _profile(db, uid, pausing=True)
+    data = json.loads(row["definition"])
+    if not row["paused"] or row["agent_id"] != data["agent_id"]:
+        raise Refuse(BAD)
+    expected = plan_of("pause", data, None, old=row, reschedule=True, paused=True)
+    expected["pause_version"] = row["version"]
+    if plan != expected:
+        raise Refuse(BAD)
 
 
 def migrate_memory(home, epoch):

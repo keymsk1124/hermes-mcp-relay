@@ -7,6 +7,8 @@ from typing import ClassVar
 from ..messages import Refuse
 from ..plugins import Launch
 
+MODEL_KEY = "MUSE_MODEL_KEY"
+
 
 class Policy:
     kind = "task"
@@ -47,7 +49,8 @@ class Policy:
         return {}
 
     def key_names(self, features):
-        return {self.model["key_env"]}
+        # An existing profile still has its key when the relay drops model settings.
+        return {self.model["key_env"] if self.model else MODEL_KEY}
 
     def secret(self, name):
         raise Refuse("モデルの鍵がありません")

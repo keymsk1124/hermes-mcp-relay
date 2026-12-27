@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -13,7 +14,7 @@ from test_http import call, running, setup, wait_status
 from hermes_mcp_relay import config
 from hermes_mcp_relay.ledger import Ledger
 from hermes_mcp_relay.messages import Refuse
-from hermes_mcp_relay.muse import google_auth, muse_profiles, policy
+from hermes_mcp_relay.muse import agents, cards, google_auth, muse_profiles, policy
 from hermes_mcp_relay.plugins import Extensions
 
 HERE = Path(__file__).resolve().parent
@@ -116,6 +117,17 @@ def test_muse_over_http(configured):
             receipt = await call(session, "confirm_agent", **confirm)
             assert receipt["status"] == "archived"
             assert await call(session, "confirm_agent", **confirm) == receipt
+            profile = path.parent / ".hermes/profiles/brief"
+            async with asyncio.timeout(10):
+                while profile.exists():
+                    await asyncio.sleep(0.1)
+            archives = (
+                path.parent
+                / ".local/state/hermes-mcp-relay/plugins/muse/archived-profiles"
+            )
+            (archive,) = archives.glob("*-brief.tar.gz")
+            assert archive.read_text() == "private archive"
+            assert archive.stat().st_mode & 0o777 == 0o600
 
     asyncio.run(scenario())
     for name in ("editor", "unlisted"):
@@ -125,23 +137,29 @@ def test_muse_over_http(configured):
     assert "fixture-key" not in (path.parent / "output").read_text()
 
 
-def test_google_opt_in(configured, monkeypatch):
+@pytest.fixture
+def start_muse(configured, monkeypatch):
     path, _, _ = configured
     root = path.parent / "state"
     monkeypatch.setattr(muse_profiles, "ROOT", path.parent / ".hermes")
     monkeypatch.setattr(muse_profiles, "PROFILES", muse_profiles.ROOT / "profiles")
     monkeypatch.setattr(policy, "current", policy.Policy())
-    listener = Mock()
-    monkeypatch.setattr(google_auth, "listen", listener)
+    monkeypatch.setattr(google_auth, "listen", Mock())
     initial = path.read_text()
-    for origin in ("http://relay.example", "https://relay.example/path", ""):
-        path.write_text(initial + f'\ngoogle_origin = "{origin}"\n')
-        with pytest.raises(ValueError, match="plugins.settings"):
-            Extensions(config.load(path), path, root)
-    for enabled in (False, True, False):
-        path.write_text(
-            initial + ('\ngoogle_origin = "https://relay.example"\n' if enabled else "")
-        )
+    env = path.parent / "secrets.env"
+    secrets = env.read_text()
+
+    @contextmanager
+    def start(*, google=False, model=True, allowed=True):
+        settings = initial
+        if google:
+            settings += '\ngoogle_origin = "https://relay.example"\n'
+        if not model:
+            settings = settings.split("secrets =")[0]
+        if not allowed:
+            settings = settings.replace(', "brief"', "")
+        path.write_text(settings)
+        env.write_text(secrets if model else secrets.split("MUSE_MODEL_KEY")[0])
         ext = Extensions(config.load(path), path, root)
         ext.prepare()
         ledger = Ledger(root)
@@ -149,44 +167,287 @@ def test_google_opt_in(configured, monkeypatch):
         ext.apply_schema(ledger)
         ext.start()
         try:
+            yield ext.tool_fns
+        finally:
+            ext.stop()
+
+    return start
+
+
+def install_test_client():
+    client = google_auth.ROOT / "client-mcp.json"
+    client.parent.mkdir(mode=0o700)
+    client.write_text(
+        json.dumps(
+            {
+                "web": {
+                    "client_id": "example",
+                    "client_secret": "fake",
+                    "redirect_uris": [google_auth.CALLBACK],
+                }
+            }
+        )
+    )
+    client.chmod(0o600)
+
+
+def test_google_opt_in(configured, start_muse):
+    path, _, _ = configured
+    initial = path.read_text()
+    for origin in ("http://relay.example", "https://relay.example/path", ""):
+        path.write_text(initial + f'\ngoogle_origin = "{origin}"\n')
+        with pytest.raises(ValueError, match="plugins.settings"):
+            Extensions(config.load(path), path, path.parent / "state")
+    for enabled in (False, True, False):
+        with start_muse(google=enabled) as tools:
             if not enabled:
-                listener.assert_not_called()
+                google_auth.listen.assert_not_called()
                 with pytest.raises(Refuse):
-                    ext.tool_fns["manage_agent"](
-                        action="connect_google", agent_id="brief"
-                    )
+                    tools["manage_agent"](action="connect_google", agent_id="brief")
                 with pytest.raises(Refuse):
-                    ext.tool_fns["change_agent"](
+                    tools["change_agent"](
                         **(CREATE | {"request_id": "disabled"}),
                         capabilities=["drive_read"],
                     )
                 with pytest.raises(Refuse):
-                    ext.tool_fns["submit_task"](**SUBMIT)
+                    tools["submit_task"](**SUBMIT)
                 continue
-            listener.assert_called_once_with()
-            client = google_auth.ROOT / "client-mcp.json"
-            client.parent.mkdir(mode=0o700)
-            client.write_text(
-                json.dumps(
-                    {
-                        "web": {
-                            "client_id": "example",
-                            "client_secret": "fake",
-                            "redirect_uris": [google_auth.CALLBACK],
-                        }
-                    }
-                )
-            )
-            client.chmod(0o600)
-            made = ext.tool_fns["change_agent"](**CREATE, capabilities=["drive_read"])
+            google_auth.listen.assert_called_once_with()
+            install_test_client()
+            made = tools["change_agent"](**CREATE, capabilities=["drive_read"])
             assert made["status"] == "needs_google"
             assert made["connect"]["url"].startswith(
                 "https://relay.example/hermes-google/start?"
             )
             with pytest.raises(Refuse):
-                ext.tool_fns["submit_task"](**SUBMIT)
-        finally:
-            ext.stop()
-            if enabled:
-                listener.return_value.shutdown.assert_called_once()
-                listener.reset_mock()
+                tools["submit_task"](**SUBMIT)
+        google_auth.listen.return_value.shutdown.assert_called_once()
+        google_auth.listen.reset_mock()
+
+
+def jobs():
+    path = muse_profiles.PROFILES / "brief/cron/jobs.json"
+    return [
+        (j["schedule"]["expr"], j["enabled"])
+        for j in json.loads(path.read_text())["jobs"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("google", "keep_model"), [(False, False), (True, True), (True, False)]
+)
+def test_pause_after_removing_configuration(
+    start_muse, monkeypatch, google, keep_model
+):
+    home = muse_profiles.PROFILES / "brief"
+    with start_muse(google=google) as tools:
+        if google:
+            install_test_client()
+        tools["change_agent"](
+            **CREATE,
+            capabilities=["drive_read"] if google else [],
+            schedule="daily 08:00",
+        )
+        assert jobs() == [("0 8 * * *", True)]
+    before = {
+        name: (home / name).read_bytes() for name in (".env", "config.yaml", "SOUL.md")
+    }
+    with start_muse(model=keep_model) as tools:
+        with monkeypatch.context() as checks:
+            checks.setattr(
+                muse_profiles, "credentials", Mock(side_effect=AssertionError)
+            )
+            checks.setattr(google_auth, "client", Mock(side_effect=AssertionError))
+            pause = tools["manage_agent"](action="pause", agent_id="brief")
+            assert pause["status"] == "paused"
+            assert jobs() == [("0 8 * * *", False)]
+        for action, args in (
+            ("resume", {}),
+            ("run", {"request_id": "run"}),
+            ("schedule", {"schedule": "none"}),
+        ):
+            with pytest.raises(Refuse):
+                tools["manage_agent"](action=action, agent_id="brief", **args)
+        with pytest.raises(Refuse):
+            tools["change_agent"](
+                action="update",
+                agent_id="brief",
+                request_id="upgrade",
+                capabilities=["drive_write"],
+            )
+        with pytest.raises(Refuse):
+            tools["submit_task"](**SUBMIT)
+    with start_muse(model=keep_model) as tools:
+        assert tools["manage_agent"](action="pause", agent_id="brief") == pause
+        assert jobs() == [("0 8 * * *", False)]
+        for name, contents in before.items():
+            assert (home / name).read_bytes() == contents
+
+
+@pytest.mark.parametrize("action", ["pause", "schedule", "resume"])
+def test_recover_only_explicit_pause_without_model(start_muse, monkeypatch, action):
+    with start_muse() as tools:
+        tools["change_agent"](**CREATE, schedule="daily 08:00")
+        manage = tools["manage_agent"]
+        if action != "pause":
+            manage(action="pause", agent_id="brief")
+        args = {"schedule": "daily 12:00"} if action == "schedule" else {}
+        with monkeypatch.context() as crash:
+            crash.setattr(muse_profiles, "execute", Mock(side_effect=KeyboardInterrupt))
+            with pytest.raises(KeyboardInterrupt):
+                manage(action=action, agent_id="brief", **args)
+        before = jobs()
+    with start_muse(model=False, allowed=False):
+        assert jobs() == before
+    with start_muse(model=False):
+        assert jobs() == [("0 8 * * *", False)]
+        with cards.connect() as db:
+            pending = db.execute("select count(*) from muse_agent_ops").fetchone()[0]
+        assert pending == (0 if action == "pause" else 1)
+    with start_muse():
+        assert jobs() == [
+            ("0 12 * * *" if action == "schedule" else "0 8 * * *", action == "resume")
+        ]
+
+
+def test_pause_protects_unowned_or_changed_profile(start_muse):
+    with start_muse(model=False) as tools, pytest.raises(Refuse):
+        tools["change_agent"](**CREATE)
+    with start_muse() as tools:
+        tools["change_agent"](**CREATE, schedule="daily 08:00")
+    home = muse_profiles.PROFILES / "brief"
+    with start_muse(model=False, allowed=False) as tools, pytest.raises(Refuse):
+        tools["manage_agent"](action="pause", agent_id="brief")
+    with start_muse(model=False) as tools:
+        for name in (".muse-owner", "config.yaml", ".env"):
+            path = home / name
+            original = path.read_bytes()
+            path.write_text("UNEXPECTED=value")
+            with pytest.raises(Refuse):
+                tools["manage_agent"](action="pause", agent_id="brief")
+            assert path.read_text() == "UNEXPECTED=value"
+            path.write_bytes(original)
+        (home / "cron").rename(home / "saved")
+        (home / "cron").symlink_to(home / "saved")
+        with pytest.raises(Refuse):
+            tools["manage_agent"](action="pause", agent_id="brief")
+        assert jobs() == [("0 8 * * *", True)]
+
+
+def test_pause_recovery_checks_generation_and_files(start_muse, monkeypatch):
+    with start_muse(google=True) as tools:
+        install_test_client()
+        tools["change_agent"](
+            **CREATE, capabilities=["drive_read"], schedule="daily 08:00"
+        )
+        with monkeypatch.context() as crash:
+            crash.setattr(muse_profiles, "execute", Mock(side_effect=KeyboardInterrupt))
+            with pytest.raises(KeyboardInterrupt):
+                tools["manage_agent"](action="pause", agent_id="brief")
+        with cards.transaction() as db:
+            generation = db.execute(
+                "select generation from muse_native_profiles"
+            ).fetchone()[0]
+            db.execute(
+                "update muse_native_profiles set generation=?", ("muse-" + "0" * 24,)
+            )
+    with start_muse() as tools:
+        with pytest.raises(muse_profiles.Busy):
+            tools["manage_agent"](action="pause", agent_id="brief")
+        assert jobs() == [("0 8 * * *", True)]
+        with cards.transaction() as db:
+            db.execute("update muse_native_profiles set generation=?", (generation,))
+        config_file = muse_profiles.PROFILES / "brief/config.yaml"
+        original = config_file.read_bytes()
+        config_file.write_bytes(b"{}")
+        agents.recover()
+        assert jobs() == [("0 8 * * *", True)]
+        assert config_file.read_bytes() == b"{}"
+        config_file.write_bytes(original)
+        agents.recover()
+        assert jobs() == [("0 8 * * *", False)]
+
+
+def test_scheduling_and_pending_limits(start_muse):
+    with start_muse() as tools:
+        tools["change_agent"](**CREATE)
+        manage = tools["manage_agent"]
+        with pytest.raises(Refuse):
+            manage(action="pause", agent_id="editor")
+        with pytest.raises(Refuse):
+            manage(action="schedule", agent_id="brief", schedule="daily 23:30,00:29")
+        manage(action="schedule", agent_id="brief", schedule="weekdays 08:00,16:00")
+        assert jobs() == [("0 8,16 * * 1-5", True)]
+        manage(action="pause", agent_id="brief")
+        assert jobs() == [("0 8,16 * * 1-5", False)]
+        manage(action="resume", agent_id="brief")
+        assert jobs() == [("0 8,16 * * 1-5", True)]
+        tools["submit_task"](**SUBMIT)
+        with pytest.raises(Refuse, match="未完了"):
+            manage(action="run", agent_id="brief", request_id="second")
+        manage(action="pause", agent_id="brief")
+        assert jobs() == [("0 8,16 * * 1-5", False)]
+        for i in range(policy.current.max_pending):
+            tools["submit_task"](
+                **(SUBMIT | {"agent_id": "editor", "request_id": f"extra-{i}"})
+            )
+        with pytest.raises(Refuse, match="未完了"):
+            manage(action="resume", agent_id="brief")
+        assert jobs() == [("0 8,16 * * 1-5", False)]
+
+
+@pytest.mark.parametrize("remote", [True, False])
+def test_google_consent_and_revocation(start_muse, monkeypatch, remote):
+    with start_muse(google=True) as tools:
+        install_test_client()
+        home = muse_profiles.PROFILES / "brief"
+        tools["change_agent"](**CREATE, capabilities=["drive_read"])
+        drive = json.loads((home / "config.yaml").read_text())["google_servers"][
+            "drive"
+        ]
+        assert drive == {
+            "url": "https://drivemcp.googleapis.com/mcp/v1",
+            "scope": "https://www.googleapis.com/auth/drive.readonly",
+        }
+        tokens = home / "mcp-tokens"
+        tokens.mkdir()
+        token = tokens / "drive.json"
+        approved = tokens / "drive.approved"
+        token.write_text('{"refresh_token":"fake-refresh"}')
+        with pytest.raises(Refuse):
+            tools["submit_task"](**SUBMIT)
+        approved.write_text("1")
+        result = tools["change_agent"](
+            action="update",
+            agent_id="brief",
+            request_id="write",
+            capabilities=["drive_read", "drive_write"],
+        )
+        assert result["status"] == "needs_google"
+        assert not token.exists() and not approved.exists()
+        drive = json.loads((home / "config.yaml").read_text())["google_servers"][
+            "drive"
+        ]
+        assert drive == {
+            "url": "https://drivemcp.googleapis.com/mcp/v1self",
+            "scope": "https://www.googleapis.com/auth/drive",
+        }
+        token.write_text('{"refresh_token":"fake-refresh"}')
+        approved.write_text("2")
+        other = muse_profiles.PROFILES / "editor/mcp-tokens"
+        other.mkdir()
+        (other / "drive.json").write_text("other")
+
+        def revoke(value):
+            assert value == "fake-refresh"
+            assert not approved.exists()
+            return remote
+
+        monkeypatch.setattr(google_auth, "revoke_token", revoke)
+        assert google_auth.availability(["drive_write"], "brief") == 2
+        result = tools["manage_agent"](action="revoke_google")
+        assert result["remote"] == ("revoked" if remote else "unconfirmed")
+        assert not token.exists() and not approved.exists()
+        assert (other / "drive.json").read_text() == "other"
+        with pytest.raises(Refuse):
+            tools["submit_task"](**SUBMIT)

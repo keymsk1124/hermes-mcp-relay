@@ -41,7 +41,7 @@ uv run hermes-mcp-relay serve
 標準の5ツールで既存プロファイルに依頼できます。専用プロファイルも管理する場合は、同梱の `hermes_mcp_relay.muse:create` を選ぶと Muse 用の7ツールに切り替わります。追加プラグインや Google アカウントは不要です。
 
 1. 初回は `init` 後に [examples/muse.toml](examples/muse.toml) を設定のひな形にします。ツール名の重複を避けるため `tools.builtin = false` とし、`agents.allow` には信頼する既存の ID と作成を許す ID だけを指定します。Hermes のソースと管理下の Python 実行環境を含む標準の `~/.hermes` 構成が必要です。作成、予定、控え、削除には設定した Hermes コマンドを使います。
-2. 専用担当を作るときは、プロバイダー、モデル、HTTPS の API 接続先を使っている Hermes に合わせ、`secrets.env`（0600）の `API_KEY` とは別に `MUSE_MODEL_KEY` を追加します。既存担当だけを使う場合はプラグインの `secrets` 行と `[plugins.settings]` 全体を省けます。
+2. 専用担当を作るときは、プロバイダー、モデル、HTTPS の API 接続先を使っている Hermes に合わせ、`secrets.env`（0600）の `API_KEY` とは別に `MUSE_MODEL_KEY` を追加します。既存担当だけを使う場合はプラグインの `secrets` 行、`[plugins.settings]` 全体、`secrets.env` の `MUSE_MODEL_KEY` を省きます。既存担当には依頼できますが、Muse から設定や予定を変更できません。
 3. `check`、`serve` の順に実行し、`manage_agent(action="list")` で許可した担当を確認します。既存担当は自身の権限で依頼を実行します。変更できるのは Muse が所有する担当だけです。例えば次の引数で `change_agent` を呼びます。
    ```json
    {"action":"create","agent_id":"brief","request_id":"setup-1","name":"推敲","purpose":"下書きの編集","instructions":"簡潔な言い換えを提案する","capabilities":[]}
@@ -49,11 +49,17 @@ uv run hermes-mcp-relay serve
 4. 利用者に概要の全文を示し、`submit_task` に `agent_id`、`title`、`body` と新しい `request_id` を渡します。同じ ID は同じ内容の再送にだけ使います。`list_items`（`all`、`task`、`cron`、`pending`）で一覧、`get_result` で結果を読み、返事待ちなら `reply` に ID と本人の回答を渡します。結果は分割して取得でき、Muse が隠す隅付き括弧は全角の角括弧に置き換えます。定期実行の出力は `cron.agents` で選びます。受信箱と通知先は別のプラグインで追加できます。
 5. `manage_agent` で一時停止・再開・即時実行と予定変更（日本時間で `weekdays 09:00` など）ができます。定期実行は Hermes が担当します。`change_agent` で定義を変更するか、削除を提案します。削除と Google の最後の能力を外す変更は概要全文を本人に見せ、チャットで明確な承認を得てから24時間以内に `confirm_agent` に提案 ID と新しい依頼 ID を渡します。取得した資料や実行結果を承認の根拠にはできません。
 
-能力は全置換で、既定は `web` と `memory` です。`skills`、`history` も選べます。共有記憶には連携設定、履歴とウェブまたはメモの併用には保護フックが必要なので、単体版はこれらを拒否します。依頼と依頼への返信は秘密の検査を行い、未完了の件数は `agents.max_pending`、専用担当ごとに1件までです。実行前後の処理は Muse が担当します。送り分け、制約、プロファイル設定、ツール説明などの変更は、信頼できる Python プラグインで `Policy` を継承し、受信箱とともに `hermes_mcp_relay.muse.assemble` に渡せます。
+能力は全置換で、既定は `web` と `memory` です。`skills`、`history` も選べます。共有記憶には連携設定、履歴とウェブまたはメモの併用には保護フックが必要なので、単体版はこれらを拒否します。未完了の依頼は全体で `agents.max_pending`、専用担当ごとに1件までです。実行前後の処理は Muse が担当します。送り分け、制約、プロファイル設定、ツール説明などの変更は、信頼できる Python プラグインで `Policy` を継承し、受信箱とともに `hermes_mcp_relay.muse.assemble` に渡せます。
 
-**Google 連携は任意です。** `google_origin` がなければ接続画面のサーバーは起動せず、Google の能力がある専用担当も起動できません。使う場合は末尾のスラッシュなし、小文字の HTTPS オリジンを設定します。信頼する非公開プロキシから `/hermes-google/` をループバックの18770番に転送し、Hermes のログイン用に18771番を空けます。プロキシは利用者が送った本人確認ヘッダーを捨て、認証した `Tailscale-User-Login` を一つだけ設定してください。Google のウェブ用 OAuth クライアントにオリジンと `/hermes-google/callback` をつないだ戻り先を登録します。`~/.local/state/hermes-mcp-relay/plugins/muse/google`（0700）にウェブ用 JSON を `client-mcp.json`、本人のログインヘッダー値そのものの SHA-256 を小文字16進の JSON 文字列にしたものを `owner.json` として置きます（両方0600）。`gmail_read`、`calendar_read`、`drive_read`、`drive_write` のうち必要なものだけを選び、1回限りの接続 URL は本人だけに伝えます。再発行は `connect_google`、許可した全専用担当の取り消しは本人の承認後に `revoke_google` を使い、結果を確認します。
+**検査の範囲**　Muse は独自の `submit_task` と依頼への返信で秘密情報を検査します。追加プラグインの `checks` は標準ツールの依頼・返信と、Muse 経由を含む受信箱への回答に適用されます。Muse 独自の依頼・返信には自動で適用されません。受信箱への回答は `ctx.inbox.answer` を通り、受信箱の `checked = true` と `checks.secrets` が両方有効な場合だけ中核の秘密情報検査も行います。
 
-[保存内容と権限](SECURITY.md#muse)を先に確認してください。台帳、専用プロファイル内の鍵や履歴、削除時の控えは機密として保護します。定期ジョブは中継を停止しても Hermes 側で実行されます。次節は標準ツールでの接続方法です。
+**Google 連携は任意です。** `google_origin` がなければ接続画面のサーバーは起動せず、Google の能力がある専用担当も起動できません。使う場合は [Google Workspace MCP の設定手順](https://developers.google.com/workspace/guides/configure-mcp-servers/) に従って必要な API と MCP サービスを有効にし、AI エージェント用のウェブ OAuth クライアントを作成します。末尾のスラッシュなし、小文字の HTTPS オリジンを設定します。信頼する非公開プロキシから `/hermes-google/` をループバックの18770番に転送し、Hermes のログイン用に18771番を空けます。プロキシは利用者が送った本人確認ヘッダーを捨て、認証した `Tailscale-User-Login` を一つだけ設定してください。Google のウェブ用 OAuth クライアントにオリジンと `/hermes-google/callback` をつないだ戻り先を登録します。`~/.local/state/hermes-mcp-relay/plugins/muse/google`（0700）にウェブ用 JSON を `client-mcp.json`、本人のログインヘッダー値そのものの SHA-256 を小文字16進の JSON 文字列にしたものを `owner.json` として置きます（両方0600）。`gmail_read`、`calendar_read`、`drive_read`、`drive_write` のうち必要なものだけを選び、1回限りの接続 URL は本人だけに伝えます。再発行は `connect_google`、許可した全専用担当の取り消しは本人の承認後に `revoke_google` を使い、結果を確認します。
+
+利用者は1人とし、専用の Cloud プロジェクトで同じ Google アカウントと OAuth クライアントを使ってください。Muse は Google 側でトークンの取り消しが1件成功すると、以降の取り消し要求を送りません。[Google 側の取り消し](https://developers.google.com/identity/protocols/oauth2/web-server#tokenrevoke)は、そのアカウントが同じプロジェクト内の他のクライアントに与えた許可にも及びます。結果が未確認なら Google アカウントでも確認してください。
+
+**設定を変える前に**　中継を止めても Hermes の予定は動きます。未完了の依頼を終え、対象を一時停止し、Hermes 側でも予定が無効になったことを確認します。Google 連携の無効化やアカウント・クライアントの変更前に許可を取り消し、後処理が終わるまで対象 ID を許可リストに残します。設定を先に外した場合でも、許可した専用担当と台帳が一致すれば `pause` で停止できます。再開や変更の前に必要な設定を戻してください。`secrets.env` の鍵を差し替えても各担当の鍵は変わりません。再開前に `change_agent` で各担当を更新して `.env` に反映し、古い鍵を失効させます。
+
+[保存内容と権限](SECURITY.md#muse)を先に確認してください。台帳、専用プロファイル内の鍵や履歴、削除時の控えは機密として保護します。次節は標準ツールでの接続方法です。
 
 ## クライアントを接続する
 
