@@ -368,6 +368,131 @@ def test_pause_recovery_checks_generation_and_files(start_muse, monkeypatch):
         assert jobs() == [("0 8 * * *", False)]
 
 
+def test_pause_recovery_after_config_migration(start_muse, monkeypatch):
+    home = muse_profiles.PROFILES / "brief"
+    with start_muse() as tools:
+        tools["change_agent"](**CREATE, schedule="daily 08:00")
+        assert jobs() == [("0 8 * * *", True)]
+        with monkeypatch.context() as crash:
+            crash.setattr(muse_profiles, "execute", Mock(side_effect=KeyboardInterrupt))
+            with pytest.raises(KeyboardInterrupt):
+                tools["manage_agent"](action="pause", agent_id="brief")
+        with cards.connect() as db:
+            assert (
+                db.execute(
+                    "select paused from muse_agents where agent_id='brief'"
+                ).fetchone()[0]
+                == 1
+            )
+            assert db.execute("select count(*) from muse_agent_ops").fetchone()[0] == 1
+            config_hash = db.execute(
+                "select config_hash from muse_native_profiles"
+            ).fetchone()[0]
+        config_file = home / "config.yaml"
+        migrated = config_file.read_bytes() + b"\n"
+        config_file.write_bytes(migrated)
+        assert jobs() == [("0 8 * * *", True)]
+    with start_muse() as tools:
+        assert jobs() == [("0 8 * * *", False)]
+        with cards.connect() as db:
+            assert db.execute("select count(*) from muse_agent_ops").fetchone()[0] == 0
+            assert (
+                db.execute("select config_hash from muse_native_profiles").fetchone()[0]
+                == config_hash
+            )
+            assert (
+                db.execute(
+                    "select paused from muse_agents where agent_id='brief'"
+                ).fetchone()[0]
+                == 1
+            )
+        assert config_file.read_bytes() == migrated
+        agents.recover()
+        assert jobs() == [("0 8 * * *", False)]
+        with cards.connect() as db:
+            assert db.execute("select count(*) from muse_agent_ops").fetchone()[0] == 0
+        result = tools["manage_agent"](action="resume", agent_id="brief")
+        assert result["status"] == "active"
+        assert jobs() == [("0 8 * * *", True)]
+
+
+def pause_interrupted_with_config_migration(start_muse, monkeypatch):
+    with start_muse() as tools:
+        tools["change_agent"](**CREATE, schedule="daily 08:00")
+        with monkeypatch.context() as crash:
+            crash.setattr(muse_profiles, "execute", Mock(side_effect=KeyboardInterrupt))
+            with pytest.raises(KeyboardInterrupt):
+                tools["manage_agent"](action="pause", agent_id="brief")
+    home = muse_profiles.PROFILES / "brief"
+    config_file = home / "config.yaml"
+    migrated = config_file.read_bytes() + b"\n"
+    config_file.write_bytes(migrated)
+    return config_file, migrated
+
+
+def test_pause_recovery_after_migration_requires_run_settings(start_muse, monkeypatch):
+    config_file, migrated = pause_interrupted_with_config_migration(
+        start_muse, monkeypatch
+    )
+    with start_muse(model=False):
+        assert jobs() == [("0 8 * * *", True)]
+        with cards.connect() as db:
+            assert db.execute("select count(*) from muse_agent_ops").fetchone()[0] == 1
+        assert config_file.read_bytes() == migrated
+    with start_muse():
+        assert jobs() == [("0 8 * * *", False)]
+        with cards.connect() as db:
+            assert db.execute("select count(*) from muse_agent_ops").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("tamper", ["owner", "keys", "links", "generation", "plan"])
+def test_pause_recovery_with_settings_still_protects_profile(
+    start_muse, monkeypatch, tamper
+):
+    config_file, migrated = pause_interrupted_with_config_migration(
+        start_muse, monkeypatch
+    )
+    home = muse_profiles.PROFILES / "brief"
+    with cards.connect() as db:
+        config_hash = db.execute(
+            "select config_hash from muse_native_profiles"
+        ).fetchone()[0]
+        plan = json.loads(db.execute("select plan from muse_agent_ops").fetchone()[0])
+    if tamper == "owner":
+        (home / ".muse-owner").write_text("not-ours")
+    elif tamper == "keys":
+        (home / ".env").write_text("OTHER_KEY=value\n")
+    elif tamper == "links":
+        moved = home / "config.saved"
+        config_file.rename(moved)
+        config_file.symlink_to(moved)
+    elif tamper == "generation":
+        with cards.transaction() as db:
+            db.execute(
+                "update muse_native_profiles set generation=?",
+                ("muse-" + "0" * 24,),
+            )
+    else:
+        plan["cron"]["paused"] = False
+        with cards.transaction() as db:
+            db.execute(
+                "update muse_agent_ops set plan=? where op='edit'",
+                (json.dumps(plan),),
+            )
+    with start_muse():
+        assert jobs() == [("0 8 * * *", True)]
+        with cards.connect() as db:
+            assert db.execute("select count(*) from muse_agent_ops").fetchone()[0] == 1
+            assert (
+                db.execute("select config_hash from muse_native_profiles").fetchone()[0]
+                == config_hash
+            )
+        if tamper == "links":
+            assert config_file.is_symlink()
+        else:
+            assert config_file.read_bytes() == migrated
+
+
 def test_scheduling_and_pending_limits(start_muse):
     with start_muse() as tools:
         tools["change_agent"](**CREATE)

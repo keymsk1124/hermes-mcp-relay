@@ -448,7 +448,7 @@ def binding(db, uid, *, owner_only=False, pausing=False):
     return _profile(db, uid, owner_only=owner_only, pausing=pausing)
 
 
-def _profile(db, uid, *, owner_only=False, pausing=False):
+def _profile(db, uid, *, owner_only=False, pausing=False, pause_recovery=False):
     row = db.execute(
         """select p.*,a.agent_id,a.definition,a.version,a.paused from muse_native_profiles p
            join muse_agents a on p.uid=a.uid where p.uid=? and a.archived_at is null""",
@@ -508,9 +508,18 @@ def _profile(db, uid, *, owner_only=False, pausing=False):
     # set of capabilities. Both are put right from the approved design.
     # Check run permissions before reporting drift. Otherwise refresh could
     # attempt a repair when the model or an integration has been disabled.
-    expected = key_names(json.loads(row["definition"])["features"], pausing=pausing)
-    if hashlib.sha256(raw).hexdigest() != row["config_hash"] or keys != expected:
+    features = json.loads(row["definition"])["features"]
+    if keys != key_names(features, pausing=pausing):
         raise Drift(BAD)
+    if hashlib.sha256(raw).hexdigest() != row["config_hash"]:
+        # Only a pause recovery may tolerate a Hermes-rewritten config, and
+        # only while the current settings still permit its features.
+        if not (pause_recovery and pausing):
+            raise Drift(BAD)
+        try:
+            check_features(features)
+        except Refuse:
+            raise Drift(BAD) from None
     return p, row
 
 
@@ -636,8 +645,9 @@ def plan_of(action, data, made, *, old=None, reschedule, paused):
 
 
 def check_pause_recovery(db, uid, plan):
-    """Only the exact pending pause may finish without run permissions."""
-    _, row = _profile(db, uid, pausing=True)
+    """Only the exact pending pause may finish without run permissions, or with a
+    migrated config while those permissions remain."""
+    _, row = _profile(db, uid, pausing=True, pause_recovery=True)
     data = json.loads(row["definition"])
     if not row["paused"] or row["agent_id"] != data["agent_id"]:
         raise Refuse(BAD)
