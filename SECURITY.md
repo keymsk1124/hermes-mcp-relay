@@ -17,3 +17,11 @@ If the API key leaks, block access immediately. From the repository root, run `u
 ## Reporting
 
 Use the repository's private vulnerability reporting channel if enabled. Otherwise ask the maintainer for a private channel without posting sensitive details. Include the version, platform, expected behavior and a minimal reproduction with synthetic data.
+
+## Muse
+
+Enabling Muse gives every bearer-key holder management rights for allowed, Muse-owned profiles. Explicit confirmation is an application workflow, not a second authentication factor. Keep a narrow allow list. Never expose the consent listener directly. Local processes can forge proxy headers, so trust the host and restrict access to loopback. Drive write grants broad read and modification rights. Retrieved material can reach model or tool providers, especially with web access. Treat results as untrusted.
+
+The ledger stores agent definitions, ownership proofs, operation plans, confirmation proposals and task history in plaintext. Managed profile folders contain instructions, memories, histories, a private `.env` with the model key and, when needed, the OAuth client secret, and Hermes-managed tokens. Updating a key in `secrets.env` does not rotate existing profile copies until their next rewrite. The `plugins/muse` state folder contains optional Google client configuration and private profile exports under `archived-profiles`. Deletion hides tasks and retires the profile asynchronously. It does not securely erase archives or ledger records.
+
+Hermes schedules run independently of this server and its turn checks. Pause or remove schedules and revoke grants before removing an agent from the allow list, disabling Google, switching tool sets or stopping the relay. Finish pending work before switching. Do not expose managed profiles through other clients or the standard tool set, which would bypass Muse's ownership, consent and turn checks. The relay verifies profile ownership and reconciles configuration drift. It cannot protect against another process with the same account's privileges.
