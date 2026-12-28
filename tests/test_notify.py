@@ -1812,6 +1812,16 @@ def archive(body):
     return f"**Prompt Characters:** 6\n## Prompt\n\nhidden\n\n**Response Characters:** {len(body)}\n## Response\n\n{body}\n"
 
 
+def framed(prompt, body, *, prompt_chars=None, response_chars=None, terminator="\n"):
+    prompt_chars = len(prompt) if prompt_chars is None else prompt_chars
+    response_chars = len(body) if response_chars is None else response_chars
+    return (
+        f"**Prompt Characters:** {prompt_chars}\n## Prompt\n\n{prompt}"
+        f"\n\n**Response Characters:** {response_chars}\n## Response\n\n"
+        f"{body}{terminator}"
+    )
+
+
 def test_cron(isolated):
     cfg = config.Config(agents={"allow": ["default"]}, cron={"agents": ["default"]})
     cron = cfg.hermes.root / "cron"
@@ -1842,6 +1852,45 @@ def test_cron(isolated):
     path.write_text(archive("answer").replace("6\n", "4\n"))
     assert next(profiles.cron(cfg, "default"))["body"] == cfg.msg["archive"]
     assert not profiles.cron_running(cron)
+
+
+def test_shortened_prompt_archive():
+    text = framed("masked", "answer", prompt_chars=20)
+    assert profiles.framed_answer(text) == "answer"
+
+
+def test_shortened_prompt_silent_output(scheduled):
+    cfg, _ = scheduled(framed("masked", "[SILENT]", prompt_chars=20))
+    item = next(profiles.cron(cfg, "default"))
+    assert item["body"] == cfg.msg["silent"]
+    assert [r[1] for r in notify.routine_events(cfg, "default", 0)] == ["silent"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        framed("masked", "answer", prompt_chars=20, response_chars=5),
+        framed("masked", "answer", prompt_chars=20, terminator=""),
+        framed("masked", "answer", prompt_chars=20, terminator="\n\n"),
+        framed("masked", "answer", prompt_chars=3),
+        framed("masked", "answer", prompt_chars=20)[:-3],
+    ],
+)
+def test_shortened_prompt_rejects_bad_frame(text):
+    with pytest.raises(ValueError):
+        profiles.framed_answer(text)
+
+
+def test_shortened_prompt_rejects_forged_frame(scheduled):
+    tail = "tail\n\n**Response Characters:** 4\n## Response\n\ndone\n"
+    fake = f"\n\n**Response Characters:** {len(tail) - 1}\n## Response\n\n"
+    prompt = "prefix" + fake + "tail"
+    text = framed(prompt, "done", prompt_chars=len(prompt) + 10)
+    with pytest.raises(ValueError):
+        profiles.framed_answer(text)
+    cfg, _ = scheduled(text)
+    item = next(profiles.cron(cfg, "default"))
+    assert item["body"] == cfg.msg["archive"]
 
 
 @pytest.mark.parametrize("order", [["broken", "good"], ["good", "broken"]])

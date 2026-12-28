@@ -209,7 +209,17 @@ def framed_answer(s):
     cut = p.end() + int(p[1])
     pattern = re.compile(r"\n\n\*\*Response Characters:\*\* (\d+)\n## Response\n\n")
     h = pattern.match(s, cut)
-    if not h or not s.endswith("\n") or len(s) - h.end() - 1 != int(h[1]):
+    if h is not None:
+        if not s.endswith("\n") or len(s) - h.end() - 1 != int(h[1]):
+            raise ValueError()
+        return s[h.end() : -1]
+    # Redaction can shorten the persisted prompt after Hermes counted it.
+    # Accept that only when one complete response frame identifies the end.
+    frames = list(pattern.finditer(s, p.end()))
+    if len(frames) != 1:
+        raise ValueError()
+    h = frames[0]
+    if h.start() >= cut or not s.endswith("\n") or len(s) - h.end() - 1 != int(h[1]):
         raise ValueError()
     return s[h.end() : -1]
 
