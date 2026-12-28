@@ -143,7 +143,7 @@ def cli(*args, timeout=60):
             stderr=subprocess.DEVNULL,
             timeout=timeout,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError, subprocess.SubprocessError:
         raise Unavailable("Hermes のコマンドを実行できませんでした") from None
     return result.returncode
 
@@ -296,7 +296,7 @@ def proof(home, owner):
             and home.is_dir()
             and unique_file(home / ".muse-owner").read_text() == owner
         )
-    except (OSError, UnicodeError, Refuse):
+    except OSError, UnicodeError, Refuse:
         return False
 
 
@@ -476,7 +476,7 @@ def _profile(db, uid, *, owner_only=False, pausing=False, pause_recovery=False):
             )
         )
         raw = get(p, "config.yaml")
-    except (UnicodeError, ValueError):
+    except UnicodeError, ValueError:
         raise Refuse(BAD) from None
     if (
         any(
@@ -535,7 +535,7 @@ def health(db, uid):
         return "drift"
     except Repair:
         return "repair"
-    except (OSError, Refuse):
+    except OSError, Refuse:
         return "broken"
     return "ok"
 
@@ -737,7 +737,7 @@ def owned_jobs(home, name):
             ):
                 raise ValueError
             break
-        except (OSError, UnicodeError, ValueError, KeyError, TypeError, Refuse):
+        except OSError, UnicodeError, ValueError, KeyError, TypeError, Refuse:
             # Hermes can replace jobs.json while it is read; try once more.
             if attempt:
                 raise Refuse(BAD) from None
@@ -759,7 +759,7 @@ def same_job(job, expr, paused):
             return datetime.fromisoformat(
                 schedule.get("run_at")
             ) == datetime.fromisoformat(expr)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return False
     return schedule.get("kind") == "cron" and schedule.get("expr") == expr
 
@@ -807,7 +807,7 @@ def purge_once(name):
     try:
         if cli("profile", "purge-identity", name, timeout=30) != 0:
             LOG.warning("purge-identity failed for %s", name)
-    except (Refuse, Unavailable):
+    except Refuse, Unavailable:
         LOG.warning("purge-identity failed for %s", name)
 
 
@@ -983,7 +983,7 @@ def settle(name, owner, data, native):
     write(home, plan)
     try:
         disk = get(home, "config.yaml").decode()
-    except (UnicodeError, Refuse):
+    except UnicodeError, Refuse:
         raise Repair(REPAIR) from None
     result = hermes(
         {

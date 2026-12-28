@@ -10,7 +10,7 @@
 
 ## 使い始める
 
-Python 3.11 以上、uv、設定済みの Hermes が必要です。この中継は Hermes Agent 1.0.7 をもとに開発しました。Hermes CLI は `hermes -p <agent> chat -Q --query-file -` に対応し、新しい会話には `--source tool`、返信には `--resume <session>` を指定できる必要があります。
+Python 3.14 以上、uv、設定済みの Hermes が必要です。この中継は Hermes Agent 1.0.7 をもとに開発しました。Hermes CLI は `hermes -p <agent> chat -Q --query-file -` に対応し、新しい会話には `--source tool`、返信には `--resume <session>` を指定できる必要があります。
 
 リポジトリのルートで実行します。
 

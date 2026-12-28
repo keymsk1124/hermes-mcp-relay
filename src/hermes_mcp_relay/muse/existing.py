@@ -91,7 +91,7 @@ def cron_running(agent_id):
         if not (directory / "jobs.json").is_file():
             return False
         return core.cron_running(directory)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+    except OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error:
         return True
 
 

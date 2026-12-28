@@ -513,7 +513,7 @@ def _factory(reference):
 def _signature(fn, *args, key):
     try:
         inspect.signature(fn).bind(*args)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         raise ValueError(key) from None
 
 
@@ -642,7 +642,7 @@ def safe_error(text, path, names, fallback="plugins.settings"):
         return fallback
     try:
         values, _ = config.credentials(path.with_name("secrets.env"), names)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return fallback
     if any(value.strip() and value.strip() in text for value in values.values()):
         return fallback
@@ -1009,7 +1009,7 @@ class Extensions:
             async def invoke():
                 try:
                     return await fn(*args, **kwargs)
-                except (Refuse, asyncio.CancelledError):
+                except Refuse, asyncio.CancelledError:
                     raise
                 except BaseException as error:  # noqa: BLE001
                     raise _PluginFailure(error) from None

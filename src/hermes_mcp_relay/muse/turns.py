@@ -82,9 +82,9 @@ def muse_plan(turn, uid, design):
             return Wait()
         try:
             home, native = profiles.binding(db, uid)
-        except (profiles.Busy, profiles.Drift):
+        except profiles.Busy, profiles.Drift:
             return Wait()
-        except (OSError, Refuse):
+        except OSError, Refuse:
             return Fail(FAILURES["repair"])
         if native["stamp"] != profiles.stamp() or home.name != design["agent_id"]:
             return Wait()

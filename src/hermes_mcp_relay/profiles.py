@@ -88,7 +88,7 @@ def exists(cfg, agent):
         if not os.access(path, os.R_OK | os.X_OK):
             raise PermissionError()
         return agent == "default" or live(path)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError, NotADirectoryError:
         return False
 
 
@@ -302,7 +302,7 @@ def latest_executions(directory):
                     ) where rank=1""")
                     if status in FINAL
                 }
-    except (OSError, sqlite3.Error):
+    except OSError, sqlite3.Error:
         pass
     return {}
 
@@ -316,7 +316,7 @@ def current_execution(job, latest):
                 > datetime.fromisoformat(latest[2]).timestamp()
             ):
                 return None
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             pass
     return latest
 

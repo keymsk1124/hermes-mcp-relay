@@ -79,7 +79,7 @@ def send_apps_script(url, key, identifier, event, once):
                 "limit",
             ):
                 return reason
-    except (OSError, ValueError, http.client.HTTPException):
+    except OSError, ValueError, http.client.HTTPException:
         pass
     return "network"
 
@@ -145,7 +145,7 @@ def send_webhook(url, key, identifier, event, once):
         with closing(connection(u.hostname, u.port, timeout=15)) as conn:
             conn.request("POST", target, data, headers)
             status = conn.getresponse().status
-    except (OSError, http.client.HTTPException):
+    except OSError, http.client.HTTPException:
         return "network"
     if 200 <= status < 300:
         return "sent"
