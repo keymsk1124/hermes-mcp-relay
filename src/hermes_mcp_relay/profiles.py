@@ -214,12 +214,22 @@ def framed_answer(s):
             raise ValueError()
         return s[h.end() : -1]
     # Redaction can shorten the persisted prompt after Hermes counted it.
-    # Accept that only when one complete response frame identifies the end.
+    # Accept that only with masked evidence and one complete response frame.
+    masked = re.compile(
+        r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*=\S{6}\.\.\.\S{3}"
+        r"(?![A-Za-z0-9_./-])"
+    )
     frames = list(pattern.finditer(s, p.end()))
     if len(frames) != 1:
         raise ValueError()
     h = frames[0]
-    if h.start() >= cut or not s.endswith("\n") or len(s) - h.end() - 1 != int(h[1]):
+    if (
+        cut >= len(s)
+        or h.start() >= cut
+        or not masked.search(s[p.end() : h.start()])
+        or not s.endswith("\n")
+        or len(s) - h.end() - 1 != int(h[1])
+    ):
         raise ValueError()
     return s[h.end() : -1]
 
