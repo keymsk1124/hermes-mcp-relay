@@ -69,7 +69,7 @@ def silent(directory, job, started, finished, zone, silent_texts=()):
             return False
         text = profiles.response(file.read_text(), job)
         return text is None or text.strip() in silent_texts
-    except (ValueError, OSError):
+    except ValueError, OSError:
         # A missing, unreadable or invalid archive must not hide a completion.
         return False
 

@@ -39,7 +39,7 @@ def flags(cfg, agent, session, since):
                    where session_id=? and role='tool' and timestamp>=?""",
                 (session, since),
             ).fetchall()
-    except (OSError, sqlite3.Error):
+    except OSError, sqlite3.Error:
         LOG.warning("lane transcript_unavailable")
         return False, False
     blocked = any(re.search(r'"error":\s*"BLOCKED', text or "") for _, text in rows)
@@ -269,7 +269,7 @@ class Lane:
                 if plan is None:
                     return self.spawn(row, cwd)
                 return self.spawn(row, cwd, plan, prompt)
-            except (OSError, TypeError, ValueError):
+            except OSError, TypeError, ValueError:
                 if row["id"] in self.jobs:
                     return
                 failure = self.cfg.msg["startup"]
@@ -293,7 +293,7 @@ class Lane:
                         pid,
                         signal.SIGTERM if waited < 2 * ORPHAN else signal.SIGKILL,
                     )
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 pass
         return False
 
@@ -312,7 +312,7 @@ class Lane:
                 raise ValueError()
             verdict = assess(self.cfg, row, result)
             session = result["session"]
-        except (FileNotFoundError, ValueError, KeyError, TypeError):
+        except FileNotFoundError, ValueError, KeyError, TypeError:
             result = {"text": "", "session": None, "exit": None, "ended": "interrupted"}
             verdict = Verdict("failed", self.cfg.msg["interrupted"])
             session = None

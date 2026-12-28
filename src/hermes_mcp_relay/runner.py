@@ -119,7 +119,7 @@ def inspect(job, stage, stopped, *, session=None, started=None, owner=None):
         out.seek(0)
         try:
             answer = verdict(out.read(REPLY_LIMIT + 1))
-        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        except ValueError, TypeError, KeyError, AttributeError, RecursionError:
             return failed
     if answer is None:
         return {}

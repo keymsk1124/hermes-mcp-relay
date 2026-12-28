@@ -5,7 +5,7 @@ description = "Send work to existing Hermes Agent profiles over Streamable HTTP 
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
     "mcp>=1.30.0,<2",
     "pydantic>=2.14.4,<3",

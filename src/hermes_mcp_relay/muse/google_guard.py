@@ -20,7 +20,7 @@ def probe(job, server):
             cwd=job["cwd"],
             timeout=45,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         return "google_temporary"
     if done.returncode:
         # Never return the diagnostic itself: it can contain the response body.
@@ -74,7 +74,7 @@ def google_result(job, session):
                 if action:
                     given.add(prefix)
             failed = any("mcp__" + name not in given for name in job["servers"])
-    except (sqlite3.Error, ValueError, KeyError, TypeError):
+    except sqlite3.Error, ValueError, KeyError, TypeError:
         failed = True
     if lost:
         return "google", sorted(lost)

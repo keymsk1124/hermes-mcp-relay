@@ -193,7 +193,7 @@ def client():
             and CALLBACK in web["redirect_uris"]
         ):
             return keys
-    except (OSError, ValueError, KeyError, TypeError):
+    except OSError, ValueError, KeyError, TypeError:
         pass
     raise Refuse(UNAVAILABLE)
 
@@ -241,7 +241,7 @@ def status(features, agent_id):
             else:
                 missing.add(name)
                 reconnect |= lost or present
-    except (OSError, ValueError, Refuse):
+    except OSError, ValueError, Refuse:
         return attention("needs_google", UNAVAILABLE), set(), None
     if not missing:
         return {}, set(), since
@@ -274,14 +274,14 @@ def stop_process(proc):
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except (OSError, ProcessLookupError):
+    except OSError, ProcessLookupError:
         try:
             proc.kill()
         except OSError:
             pass
     try:
         proc.wait(timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         pass
 
 
@@ -437,7 +437,7 @@ def revoke():
                     (home, rel, owner)
                     for rel in profiles.clear_google(home, SERVERS, owner)
                 )
-            except (OSError, Refuse):
+            except OSError, Refuse:
                 incomplete = True
         remote = "unconfirmed" if incomplete else "not_connected"
         keys = {f"mcp-tokens/{name}.json" for name in SERVERS}
@@ -455,7 +455,7 @@ def revoke():
                 if isinstance(token, str) and token and revoke_token(token):
                     remote = "revoked"
                     break
-            except (OSError, Refuse, http.client.HTTPException, ValueError):
+            except OSError, Refuse, http.client.HTTPException, ValueError:
                 continue
         for home, rel, owner in files:
             if not home.exists() and not home.is_symlink():
@@ -467,7 +467,7 @@ def revoke():
                 continue
             try:
                 profiles.drop(home, rel)
-            except (OSError, Refuse):
+            except OSError, Refuse:
                 if not home.exists() and not home.is_symlink():
                     continue
                 incomplete = True
@@ -540,7 +540,7 @@ def read_url(proc, timeout=20):
             with proc.stderr:
                 for line in proc.stderr:
                     lines.put(line)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         lines.put(None)
 
@@ -673,7 +673,7 @@ def callback(state_key, code, cookie, iss=""):
             )
         try:
             return finish_login(flow, code, state_key, iss)
-        except (OSError, http.client.HTTPException, subprocess.TimeoutExpired):
+        except OSError, http.client.HTTPException, subprocess.TimeoutExpired:
             raise Refuse(FAILED) from None
         finally:
             drop(state_key, flow)
@@ -737,7 +737,7 @@ def owner(headers):
         return hmac.compare_digest(
             hashlib.sha256(logins[0].encode()).hexdigest(), read("owner.json")
         )
-    except (OSError, Refuse, TypeError, ValueError):
+    except OSError, Refuse, TypeError, ValueError:
         return False
 
 

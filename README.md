@@ -10,7 +10,7 @@ This is an unofficial project, unaffiliated with Nous Research.
 
 ## Quick start
 
-Use Python 3.11+, uv and a working Hermes installation. The relay was written against Hermes Agent 1.0.7. The CLI must support `hermes -p <agent> chat -Q --query-file -` with `--source tool` for new conversations and `--resume <session>` for replies.
+Use Python 3.14+, uv and a working Hermes installation. The relay was written against Hermes Agent 1.0.7. The CLI must support `hermes -p <agent> chat -Q --query-file -` with `--source tool` for new conversations and `--resume <session>` for replies.
 
 Run these commands from the repository root.
 
