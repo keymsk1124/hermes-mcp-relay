@@ -137,6 +137,7 @@ def definitions(items, get, answer_item):
                 "skills",
                 "history",
                 "shared",
+                "terminal",
                 "gmail_read",
                 "calendar_read",
                 "drive_read",

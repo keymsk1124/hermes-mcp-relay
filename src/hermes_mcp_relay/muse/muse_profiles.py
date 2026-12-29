@@ -43,6 +43,7 @@ CAPABILITIES = {
     "skills": "専用スキルの参照",
     "history": "専用の履歴検索",
     "shared": "共有記憶の参照（ウェブと併用不可）",
+    "terminal": "ターミナル・ファイル操作（このMacでのコマンド実行）",
 }
 DEFAULT = ["web", "memory"]
 PROMPT = (
@@ -547,6 +548,10 @@ def check_features(features):
         raise Refuse(google_auth.UNAVAILABLE)
     if "shared" in features and not policy.current.shared:
         raise Refuse("共有記憶は設定されていません")
+    if "terminal" in features and (
+        google_auth.needed(features) or "shared" in features
+    ):
+        raise Refuse("ターミナル操作はGoogle・共有記憶の能力と併用できません")
     if (
         {"shared", "history"} & set(features)
         and {"web", "memory"} & set(features)
