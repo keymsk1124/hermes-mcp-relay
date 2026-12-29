@@ -18,6 +18,18 @@ NATIVE = {
     "memory": ("memory", ["memory"]),
     "history": ("session_search", ["session_search"]),
     "skills": ("skills", ["skills_list", "skill_view", "skill_manage"]),
+    # The terminal capability also enables the file toolset (see config()).
+    "terminal": (
+        "terminal",
+        [
+            "terminal",
+            "process_manage",
+            "read_file",
+            "write_file",
+            "patch",
+            "search_files",
+        ],
+    ),
 }
 MCP = {
     "gmail": ["search_threads", "get_message", "get_thread"],
@@ -85,6 +97,8 @@ def config(features=(), client_id="", data=None):
     model = data["model"]
     limits = settings.get("limits", {})
     enabled = [group for feature, (group, _) in NATIVE.items() if feature in features]
+    if "terminal" in features:
+        enabled.append("file")
     enabled.extend("mcp-" + name for name in servers)
     restricted = [
         "project",

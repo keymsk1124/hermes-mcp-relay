@@ -576,3 +576,19 @@ def test_google_consent_and_revocation(start_muse, monkeypatch, remote):
         assert (other / "drive.json").read_text() == "other"
         with pytest.raises(Refuse):
             tools["submit_task"](**SUBMIT)
+
+
+def test_terminal_capability(monkeypatch):
+    from hermes_mcp_relay.muse import native_runtime
+
+    assert "terminal" in muse_profiles.CAPABILITIES
+    group, tools = native_runtime.NATIVE["terminal"]
+    assert group == "terminal"
+    assert {"terminal", "process_manage", "read_file", "write_file"} <= set(tools)
+    monkeypatch.setattr(policy.current, "model", {"key_env": "MUSE_MODEL_KEY"})
+    monkeypatch.setattr(policy.current, "shared", True)
+    monkeypatch.setattr(google_auth, "ORIGIN", "https://example.invalid")
+    muse_profiles.check_features(["memory", "terminal"])
+    for features in (["terminal", "gmail_read"], ["terminal", "shared"]):
+        with pytest.raises(Refuse):
+            muse_profiles.check_features(features)
